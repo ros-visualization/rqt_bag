@@ -446,9 +446,19 @@ class BagWidget(QWidget):
         try:
             # Background Process Status
             background_progress = self._timeline.background_progress
+            with self._timeline.entry_load_lock:
+                entry_loads_in_progress = self._timeline.entry_loads_in_progress
+                entry_loading_started_time = self._timeline.entry_loading_started_time
+            # debounce to avoid flickering in the statusbar for very short loads
+            can_show_entry_loading = entry_loading_started_time is not None and \
+                                     time.time() - entry_loading_started_time > 0.25
             if self._status_text == '':
                 if background_progress > 0:
                     self.progress_bar.setFormat('Indexing %p%')
+                    self.progress_bar.setTextVisible(True)
+                elif entry_loads_in_progress > 0 and can_show_entry_loading:
+                    self.progress_bar.setFormat(
+                        f'Messages to be loaded: {entry_loads_in_progress}')
                     self.progress_bar.setTextVisible(True)
                 else:
                     self.progress_bar.setTextVisible(False)

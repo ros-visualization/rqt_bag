@@ -121,6 +121,10 @@ class BagTimeline(QGraphicsScene):
         # Lockless snapshot of topic->datatype, rebuilt whenever bags or topics change.
         self._topic_datatypes = {}
 
+        self.entry_load_lock = threading.Lock()
+        self.entry_loads_in_progress = 0
+        self.entry_loading_started_time = None
+
         # Database settings
         self.serialization_format = 'cdr'
         self.storage_id = rosbag2_py.get_default_storage_id()
@@ -388,14 +392,16 @@ class BagTimeline(QGraphicsScene):
         :param topic: the topic to be accessed, ''str''
         :return: tuple of (bag, entry) corresponding to time t and topic, ''(rosbag2.bag, msg)''
         """
+        entry_bag, entry = None, None
+        self.notify_message_loading_started()
         with self._bag_lock:
-            entry_bag, entry = None, None
             for bag in self._bags:
                 bag_entry = bag.get_entry(t, topic)
                 if bag_entry and (not entry or bag_entry.timestamp > entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-            return entry_bag, entry
+        self.notify_message_loading_finished()
+        return entry_bag, entry
 
     def get_entry_before(self, t):
         """
@@ -404,14 +410,16 @@ class BagTimeline(QGraphicsScene):
         :param t: time, ''rclpy.time.Time''
         :return: tuple of (bag, entry) corresponding to time t, ''(rosbag2.bag, msg)''
         """
+        entry_bag, entry = None, None
+        self.notify_message_loading_started()
         with self._bag_lock:
-            entry_bag, entry = None, None
             for bag in self._bags:
                 bag_entry = bag.get_entry(t - Duration(nanoseconds=1))
                 if bag_entry and (not entry or bag_entry.timestamp < entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-            return entry_bag, entry
+        self.notify_message_loading_finished()
+        return entry_bag, entry
 
     def get_entry_after(self, t, topic=None):
         """
@@ -420,14 +428,16 @@ class BagTimeline(QGraphicsScene):
         :param t: time, ''rclpy.time.Time''
         :return: tuple of (bag, entry) corresponding to time t, ''(rosbag2.bag, msg)''
         """
+        entry_bag, entry = None, None
+        self.notify_message_loading_started()
         with self._bag_lock:
-            entry_bag, entry = None, None
             for bag in self._bags:
                 bag_entry = bag.get_entry_after(t, topic)
                 if bag_entry and (not entry or bag_entry.timestamp < entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-            return entry_bag, entry
+        self.notify_message_loading_finished()
+        return entry_bag, entry
 
     def get_next_message_time(self):
         """
@@ -596,8 +606,12 @@ class BagTimeline(QGraphicsScene):
         self.stop_background_task()
 
     def read_message(self, bag, position, topic):
+        self.notify_message_loading_started()
         with self._bag_lock:
-            return bag.get_entry(Time(nanoseconds=position), topic)
+            entry = bag.get_entry(Time(nanoseconds=position), topic)
+        self.notify_message_loading_finished()
+
+        return entry
 
     # Zooming
 
@@ -824,6 +838,21 @@ class BagTimeline(QGraphicsScene):
         for cv in self._playhead_positions_cvs.values():
             with cv:
                 cv.notify_all()
+    
+    def notify_message_loading_started(self):
+        with self.entry_load_lock:
+            if self.entry_loads_in_progress == 0:
+                self.entry_loading_started_time = time.time()
+            self.entry_loads_in_progress += 1
+        self.status_bar_changed_signal.emit()
+    
+    def notify_message_loading_finished(self):
+        with self.entry_load_lock:
+            self.entry_loads_in_progress -= 1
+            if self.entry_loads_in_progress <= 0:
+                self.entry_loads_in_progress = 0
+                self.entry_loading_started_time = None
+        self.status_bar_changed_signal.emit()
 
     # Views / listeners
     def add_view(self, topic, frame):
