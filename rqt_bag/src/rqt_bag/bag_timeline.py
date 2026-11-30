@@ -912,7 +912,12 @@ class BagTimeline(QGraphicsScene):
         self.play_speed = new_play_speed
 
     def navigate_start(self):
-        self._timeline_frame.playhead = self._timeline_frame.play_region[0]
+        start_stamp = self._timeline_frame.play_region[0]
+        # There is nowhere to go until a bag is loaded
+        if start_stamp is not None:
+            self._timeline_frame.playhead = start_stamp
 
     def navigate_end(self):
-        self._timeline_frame.playhead = self._timeline_frame.play_region[1]
+        end_stamp = self._timeline_frame.play_region[1]
+        if end_stamp is not None:
+            self._timeline_frame.playhead = end_stamp
