@@ -191,9 +191,11 @@ class Recorder(object):
                                   file=sys.stderr)
                             self._failed_topics.add(topic)
 
-                # Wait a while
-                self._stop_condition.acquire()
-                self._stop_condition.wait(self._master_check_interval)
+                # Wait a while, unless stop() was called in the meantime. The lock must be
+                # released afterwards, or a later stop() would block forever.
+                with self._stop_condition:
+                    if not self._stop_flag:
+                        self._stop_condition.wait(self._master_check_interval)
 
         except Exception as ex:
             print(f'Error recording to bag: {str(ex)}', file=sys.stderr)
