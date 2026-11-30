@@ -219,12 +219,11 @@ class Recorder(object):
         return False
 
     def _unsubscribe(self, topic):
-        try:
-            self._node.destroy_subscription(self, self._subscriber_helpers[topic].subscriber)
-        except Exception:
-            return
-
-        del self._subscriber_helpers[topic]
+        helper = self._subscriber_helpers.pop(topic, None)
+        # The helper has no subscriber when the topic had no publishers
+        subscriber = getattr(helper, 'subscriber', None)
+        if subscriber is not None:
+            self._node.destroy_subscription(subscriber)
 
     def _record(self, topic, msg, msg_type_name):
         if self._paused:
