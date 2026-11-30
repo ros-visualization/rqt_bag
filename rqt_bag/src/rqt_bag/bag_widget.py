@@ -29,12 +29,13 @@
 import math
 import os
 import queue
+import threading
 import time
 
 from ament_index_python import get_resource
 
 from python_qt_binding import loadUi
-from python_qt_binding.QtCore import qDebug, Qt, QThread, qWarning, Signal
+from python_qt_binding.QtCore import qDebug, QObject, Qt, QTimer, qWarning, Signal
 from python_qt_binding.QtGui import QIcon, QResizeEvent
 from python_qt_binding.QtWidgets import QFileDialog, QGraphicsView, QWidget
 
@@ -53,7 +54,7 @@ class BagGraphicsView(QGraphicsView):
         super().__init__()
 
 
-class BagLoaderThread(QThread):
+class BagLoader(QObject):
     """
     Opens bag files in the background.
 
@@ -65,17 +66,23 @@ class BagLoaderThread(QThread):
     bag_opened = Signal(object, object, object)  # (bag or None, filename, error or None)
 
     def __init__(self):
-        super(BagLoaderThread, self).__init__()
+        super(BagLoader, self).__init__()
         self._filenames = queue.Queue()
+        # Opening a bag cannot be interrupted. A daemon thread can be left behind
+        # when the widget is closed in the middle of it.
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
 
     def load(self, filename):
         self._filenames.put(filename)
 
     def stop(self):
         self._filenames.put(None)
-        self.wait(2000)
+        self._thread.join(2.0)
 
-    def run(self):
+    def _run(self):
         while True:
             filename = self._filenames.get()
             if filename is None:
@@ -180,13 +187,14 @@ class BagWidget(QWidget):
         self._recording = False
         self._status_text = ''
         self._closing = False
+        self._entry_loading_refresh_pending = False
 
         self._timeline.status_bar_changed_signal.connect(self._update_status_bar)
         self.set_status_text.connect(self._set_status_text)
 
         # Bags are opened in the background so that the GUI stays responsive
         # while large bags are being loaded.
-        self._bag_loader = BagLoaderThread()
+        self._bag_loader = BagLoader()
         self._bag_loader.bag_opened.connect(self._bag_opened)
         self._bag_loader.start()
 
@@ -349,7 +357,6 @@ class BagWidget(QWidget):
         self.set_status_text.emit(f"Loading '{os.path.split(filename)[0]}' ...")
         self._bag_loader.load(filename)
 
-
     def _bag_opened(self, bag, filename, error):
         """Add a bag opened by the loader thread to the timeline."""
         if self._closing:
@@ -440,6 +447,10 @@ class BagWidget(QWidget):
             return time.strftime('%b %d %Y %H:%M:%S',
                                  time.localtime(t_sec)) + '.%03d' % (t_nsec * 1e-9)
 
+    def _refresh_entry_loading_status(self):
+        self._entry_loading_refresh_pending = False
+        self._update_status_bar()
+
     def _update_status_bar(self):
         # TODO Figure out why this function is causing a "RuntimeError: wrapped
         # C/C++ object of %S has been deleted" on close if the playhead is moving
@@ -450,8 +461,14 @@ class BagWidget(QWidget):
                 entry_loads_in_progress = self._timeline.entry_loads_in_progress
                 entry_loading_started_time = self._timeline.entry_loading_started_time
             # debounce to avoid flickering in the statusbar for very short loads
-            can_show_entry_loading = entry_loading_started_time is not None and \
-                                     time.time() - entry_loading_started_time > 0.25
+            can_show_entry_loading = (
+                entry_loading_started_time is not None and
+                time.time() - entry_loading_started_time > 0.25)
+            if entry_loads_in_progress > 0 and not can_show_entry_loading and \
+                    not self._entry_loading_refresh_pending:
+                # nothing else may update the status bar once the debounce time is over
+                self._entry_loading_refresh_pending = True
+                QTimer.singleShot(300, self._refresh_entry_loading_status)
             if self._status_text == '':
                 if background_progress > 0:
                     self.progress_bar.setFormat('Indexing %p%')

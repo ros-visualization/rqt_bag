@@ -68,6 +68,11 @@ class MessageLoaderThread(threading.Thread):
                         return
                 self._seen_playhead_generation = self.timeline.playhead_generation
 
+            # Don't bother looking the message up if there are no listeners. A new
+            # listener resets this loader and wakes it up again.
+            if not self.timeline.has_listeners(self.topic):
+                continue
+
             # Resolve the position of the playhead on this topic.
             playhead = self.timeline._timeline_frame.playhead
             if playhead is None:
@@ -81,10 +86,6 @@ class MessageLoaderThread(threading.Thread):
             self.bag_playhead_position = (bag, playhead_position)
             with cv:
                 self.timeline._playhead_positions[self.topic] = (bag, playhead_position)
-
-            # Don't bother loading the message if there are no listeners
-            if not self.timeline.has_listeners(self.topic):
-                continue
 
             # Load the message
             if playhead_position is None:

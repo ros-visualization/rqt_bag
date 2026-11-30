@@ -58,9 +58,11 @@ class FakeTimeline:
         self._listeners = set()
         self._timeline_frame = SimpleNamespace(playhead=None)
         self.read_calls = []
+        self.get_entry_calls = 0
 
     def get_entry(self, t, topic):
         assert topic == TOPIC
+        self.get_entry_calls += 1
         position = None
         for timestamp in MESSAGES:
             if timestamp <= t.nanoseconds:
@@ -151,12 +153,15 @@ def test_loader_resolves_entry_before_first_message():
         loader.stop()
 
 
-def test_loader_without_listeners_records_position_only():
+def test_loader_without_listeners_does_not_touch_the_bag():
     timeline = FakeTimeline()
     loader = MessageLoaderThread(timeline, TOPIC)
     try:
         timeline.set_playhead(BASE_TIME_NS + 2 * STEP_NS)
-        assert wait_until(lambda: TOPIC in timeline._playhead_positions)
+        assert wait_until(
+            lambda: loader._seen_playhead_generation == timeline.playhead_generation)
+        time.sleep(0.1)
+        assert timeline.get_entry_calls == 0
         assert timeline.read_calls == []
         # Once a listener appears, the current message is loaded
         timeline._listeners.add(TOPIC)

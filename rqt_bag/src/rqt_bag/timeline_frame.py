@@ -874,37 +874,49 @@ class TimelineFrame(QGraphicsItem):
         if self._start_stamp is None or self._end_stamp is None:
             return 0
 
-        if isinstance(topic, Iterable) and not isinstance(topic, str):
-            topics = [t for t in topic if t in self.invalidated_caches]
+        requested = list(topic) if isinstance(topic, Iterable) and not isinstance(topic, str) \
+            else [topic]
+
+        # The lock is only held to pick the topics up, not while the bags are read, so
+        # that adding another bag never has to wait for the indexing to finish.
+        with self.index_cache_cv:
+            topics = [t for t in requested if t in self.invalidated_caches]
             if len(topics) == 0:
                 return 0
-        else:
-            if topic not in self.invalidated_caches:
-                return 0
-            topics = [topic]
 
-        start_time = self._start_stamp
-        for t in topics:
-            if t not in self.index_cache:
-                # Don't have any cache of messages in this topic
-                topic_cache = []
-                self.index_cache[t] = topic_cache
-            else:
-                topic_cache = self.index_cache[t]
+            start_time = self._start_stamp
+            topic_caches = {}
+            for t in topics:
+                self.invalidated_caches.remove(t)
+                # Reuse the cache of messages in this topic, if there is any
+                topic_cache = self.index_cache.setdefault(t, [])
                 if len(topic_cache) > 0:
                     start_time = min(start_time, Time(seconds=max(0.0, topic_cache[-1])))
+                topic_caches[t] = topic_cache
 
         end_time = self._end_stamp
 
         newly_added = 0
-        for entry in self.scene().get_entries(topics, start_time, end_time, progress_cb):
-            topic_cache = self.index_cache[entry.topic]
-            topic_cache.append(bag_helper.to_sec(Time(nanoseconds=entry.timestamp)))
-            newly_added += 1
-
-        for t in topics:
-            if t in self.invalidated_caches:
-                self.invalidated_caches.remove(t)
+        completed = False
+        try:
+            for entry in self.scene().get_entries(topics, start_time, end_time, progress_cb):
+                if entry.topic in self.invalidated_caches:
+                    # A bag with this topic was added in the meantime, so what is being
+                    # read is outdated.
+                    break
+                topic_caches[entry.topic].append(
+                    bag_helper.to_sec(Time(nanoseconds=entry.timestamp)))
+                newly_added += 1
+            else:
+                completed = True
+        finally:
+            if not completed:
+                # Start over with all topics of this run; their caches are incomplete.
+                with self.index_cache_cv:
+                    for t in topics:
+                        if self.index_cache.get(t) is topic_caches[t]:
+                            del self.index_cache[t]
+                        self.invalidated_caches.add(t)
 
         return newly_added
 

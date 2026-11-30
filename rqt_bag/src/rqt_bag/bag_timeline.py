@@ -26,6 +26,7 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+from contextlib import contextmanager
 import threading
 import time
 from typing import Callable, Iterable, Iterator, Optional, Tuple, Union
@@ -124,6 +125,7 @@ class BagTimeline(QGraphicsScene):
         self.entry_load_lock = threading.Lock()
         self.entry_loads_in_progress = 0
         self.entry_loading_started_time = None
+        self._entry_load_signal_time = 0.0
 
         # Database settings
         self.serialization_format = 'cdr'
@@ -393,14 +395,12 @@ class BagTimeline(QGraphicsScene):
         :return: tuple of (bag, entry) corresponding to time t and topic, ''(rosbag2.bag, msg)''
         """
         entry_bag, entry = None, None
-        self.notify_message_loading_started()
-        with self._bag_lock:
+        with self._message_loading(), self._bag_lock:
             for bag in self._bags:
                 bag_entry = bag.get_entry(t, topic)
                 if bag_entry and (not entry or bag_entry.timestamp > entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-        self.notify_message_loading_finished()
         return entry_bag, entry
 
     def get_entry_before(self, t):
@@ -411,14 +411,12 @@ class BagTimeline(QGraphicsScene):
         :return: tuple of (bag, entry) corresponding to time t, ''(rosbag2.bag, msg)''
         """
         entry_bag, entry = None, None
-        self.notify_message_loading_started()
-        with self._bag_lock:
+        with self._message_loading(), self._bag_lock:
             for bag in self._bags:
                 bag_entry = bag.get_entry(t - Duration(nanoseconds=1))
                 if bag_entry and (not entry or bag_entry.timestamp < entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-        self.notify_message_loading_finished()
         return entry_bag, entry
 
     def get_entry_after(self, t, topic=None):
@@ -429,14 +427,12 @@ class BagTimeline(QGraphicsScene):
         :return: tuple of (bag, entry) corresponding to time t, ''(rosbag2.bag, msg)''
         """
         entry_bag, entry = None, None
-        self.notify_message_loading_started()
-        with self._bag_lock:
+        with self._message_loading(), self._bag_lock:
             for bag in self._bags:
                 bag_entry = bag.get_entry_after(t, topic)
                 if bag_entry and (not entry or bag_entry.timestamp < entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-        self.notify_message_loading_finished()
         return entry_bag, entry
 
     def get_next_message_time(self):
@@ -606,12 +602,8 @@ class BagTimeline(QGraphicsScene):
         self.stop_background_task()
 
     def read_message(self, bag, position, topic):
-        self.notify_message_loading_started()
-        with self._bag_lock:
-            entry = bag.get_entry(Time(nanoseconds=position), topic)
-        self.notify_message_loading_finished()
-
-        return entry
+        with self._message_loading(), self._bag_lock:
+            return bag.get_entry(Time(nanoseconds=position), topic)
 
     # Zooming
 
@@ -838,21 +830,40 @@ class BagTimeline(QGraphicsScene):
         for cv in self._playhead_positions_cvs.values():
             with cv:
                 cv.notify_all()
-    
+
     def notify_message_loading_started(self):
-        with self.entry_load_lock:
-            if self.entry_loads_in_progress == 0:
-                self.entry_loading_started_time = time.time()
-            self.entry_loads_in_progress += 1
-        self.status_bar_changed_signal.emit()
-    
+        self._entry_loads_changed(1)
+
     def notify_message_loading_finished(self):
+        self._entry_loads_changed(-1)
+
+    @contextmanager
+    def _message_loading(self):
+        """Count a message lookup as in progress, also if the lookup raises."""
+        self.notify_message_loading_started()
+        try:
+            yield
+        finally:
+            self.notify_message_loading_finished()
+
+    def _entry_loads_changed(self, delta):
         with self.entry_load_lock:
-            self.entry_loads_in_progress -= 1
-            if self.entry_loads_in_progress <= 0:
-                self.entry_loads_in_progress = 0
+            was_loading = self.entry_loads_in_progress > 0
+            self.entry_loads_in_progress = max(0, self.entry_loads_in_progress + delta)
+            is_loading = self.entry_loads_in_progress > 0
+            if is_loading and not was_loading:
+                self.entry_loading_started_time = time.time()
+            elif not is_loading:
                 self.entry_loading_started_time = None
-        self.status_bar_changed_signal.emit()
+            # Every message loader reports its lookups, which is a lot of updates on
+            # each move of the playhead. The status bar only has to know when the
+            # loading starts and ends; the count in between is refreshed at a low rate.
+            now = time.monotonic()
+            notify = was_loading != is_loading or now - self._entry_load_signal_time >= 0.1
+            if notify:
+                self._entry_load_signal_time = now
+        if notify:
+            self.status_bar_changed_signal.emit()
 
     # Views / listeners
     def add_view(self, topic, frame):
