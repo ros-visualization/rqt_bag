@@ -165,8 +165,13 @@ class Player(QObject):
 
         # Create publisher if this is the first message on the topic
         if entry.topic not in self._publishers:
-            rosbag2_qos = bag.get_topic_metadata(entry.topic).offered_qos_profiles[0]
-            qos = convert_rclcpp_qos_to_rclpy_qos(rosbag2_qos)
+            offered_qos_profiles = bag.get_topic_metadata(entry.topic).offered_qos_profiles
+            if offered_qos_profiles:
+                qos = convert_rclcpp_qos_to_rclpy_qos(offered_qos_profiles[0])
+            else:
+                # The bag does not say how the topic was published (it was not recorded
+                # by `ros2 bag record`, for instance), so use the default QoS.
+                qos = QoSProfile(depth=10)
             self.create_publisher(entry.topic, ros_message, qos)
 
         if self._publish_clock:
