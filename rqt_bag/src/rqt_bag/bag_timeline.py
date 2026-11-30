@@ -59,6 +59,7 @@ class BagTimeline(QGraphicsScene):
     """
     status_bar_changed_signal = Signal()
     selected_region_changed = Signal(Time, Time)
+    timeline_height_changed = Signal()
 
     def __init__(self, context, publish_clock):
         """
