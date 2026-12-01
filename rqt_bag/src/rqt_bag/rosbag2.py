@@ -270,17 +270,26 @@ class Rosbag2:
         else:
             topics = [topic] if topic is not None else []
 
+        # Crop the range to the bag time range
+        if t_start > self.get_latest_timestamp() or t_end < self.get_earliest_timestamp():
+            return 0
+        t_start = max(t_start, self.get_earliest_timestamp())
+        t_end = min(t_end, self.get_latest_timestamp())
+
+        num_messages = 0
+        for t_info in self.metadata.topics_with_message_count:
+            if t_info.topic_metadata.name in topics:
+                num_messages += t_info.message_count
+
+        if t_end == t_start:
+            return 1 if num_messages > 0 else 0
+
         range_duration = bag_helper.to_sec(t_end - t_start)
         bag_duration = bag_helper.to_sec(
             self.get_latest_timestamp() - self.get_earliest_timestamp())
         # All messages of a bag with a single message, or with several messages with the
         # same timestamp, are at one instant; assume that the range contains it.
         fraction = range_duration / bag_duration if bag_duration > 0.0 else 1.0
-
-        num_messages = 0
-        for t_info in self.metadata.topics_with_message_count:
-            if t_info.topic_metadata.name in topics:
-                num_messages += t_info.message_count
 
         return int(fraction * num_messages)
 
