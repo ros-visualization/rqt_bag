@@ -56,14 +56,20 @@ class IndexCacheThread(threading.Thread):
                     if self._stop_flag:
                         return
 
-                # Update the index for all invalidated topics
-                def progress_cb(progress: int) -> None:
-                    if not self._stop_flag:
-                        self.timeline.scene().background_progress = progress
-                        self.timeline.scene().status_bar_changed_signal.emit()
-
                 topics = self.timeline.invalidated_caches.intersection(set(self.timeline.topics))
-                updated = (self.timeline._update_index_cache(topics, progress_cb) > 0)
+
+            def progress_cb(progress: int) -> None:
+                if not self._stop_flag:
+                    self.timeline.scene().background_progress = progress
+                    self.timeline.scene().status_bar_changed_signal.emit()
+                    # Show the newly indexed messages on the timeline, so
+                    # that loading progress is visible while indexing.
+                    self.timeline.scene().update()
+
+            # Update the index for all invalidated topics. This reads the bags, which can
+            # take long, so it runs without index_cache_cv: adding a bag needs that lock
+            # and would otherwise block (the GUI thread) until the indexing is done.
+            updated = (self.timeline._update_index_cache(topics, progress_cb) > 0)
 
             if updated:
                 self.timeline.scene().background_progress = 0

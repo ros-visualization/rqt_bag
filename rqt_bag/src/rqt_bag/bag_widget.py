@@ -28,12 +28,14 @@
 
 import math
 import os
+import queue
+import threading
 import time
 
 from ament_index_python import get_resource
 
 from python_qt_binding import loadUi
-from python_qt_binding.QtCore import qDebug, Qt, qWarning, Signal
+from python_qt_binding.QtCore import qDebug, QObject, Qt, QTimer, qWarning, Signal
 from python_qt_binding.QtGui import QIcon
 from python_qt_binding.QtWidgets import QFileDialog, QGraphicsView, QWidget
 
@@ -61,6 +63,51 @@ class BagGraphicsView(QGraphicsView):
         # viewport, which makes the bottom of the timeline unreachable.
         super(BagGraphicsView, self).resizeEvent(event)
         self.resized.emit()
+
+
+class BagLoader(QObject):
+    """
+    Opens bag files in the background.
+
+    Reading the metadata of a bag can take a long time for large bags, so bags
+    are opened outside of the GUI thread; the opened bag (or the error) is
+    delivered to the GUI thread via the bag_opened signal.
+    """
+
+    bag_opened = Signal(object, object, object)  # (bag or None, filename, error or None)
+
+    def __init__(self):
+        super(BagLoader, self).__init__()
+        self._filenames = queue.Queue()
+        # Opening a bag cannot be interrupted. A daemon thread can be left behind
+        # when the widget is closed in the middle of it.
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def load(self, filename):
+        self._filenames.put(filename)
+
+    def stop(self):
+        self._filenames.put(None)
+        self._thread.join(2.0)
+
+    def _run(self):
+        while True:
+            filename = self._filenames.get()
+            if filename is None:
+                return
+            bag, error = None, None
+            try:
+                bag = Rosbag2(filename)
+            except Exception as ex:
+                error = str(ex)
+            try:
+                self.bag_opened.emit(bag, filename, error)
+            except RuntimeError:
+                # The widget was closed while the bag was being opened.
+                return
 
 
 class BagWidget(QWidget):
@@ -149,6 +196,9 @@ class BagWidget(QWidget):
         self.save_button.setEnabled(False)
 
         self._recording = False
+        self._status_text = ''
+        self._closing = False
+        self._entry_loading_refresh_pending = False
 
         self._timeline.status_bar_changed_signal.connect(self._update_status_bar)
         # the timeline only calculates its own bounds while it is drawn, so it has to report
@@ -156,6 +206,12 @@ class BagWidget(QWidget):
         self._timeline.timeline_height_changed.connect(
             self._update_scene_rect, Qt.ConnectionType.QueuedConnection)
         self.set_status_text.connect(self._set_status_text)
+
+        # Bags are opened in the background so that the GUI stays responsive
+        # while large bags are being loaded.
+        self._bag_loader = BagLoader()
+        self._bag_loader.bag_opened.connect(self._bag_opened)
+        self._bag_loader.start()
 
     def graphics_view_on_key_press(self, event):
         key = event.key()
@@ -301,6 +357,12 @@ class BagWidget(QWidget):
             self.load_bag(filename)
 
     def load_bag(self, filename):
+        """
+        Load a bag file.
+
+        The bag is opened in the background; the timeline is updated from
+        _bag_opened() once the bag has been read.
+        """
         qDebug(f"Loading '{filename.encode(errors='replace')}' ...")
 
         # QProgressBar can EITHER: show text or show a bouncing loading bar,
@@ -308,16 +370,15 @@ class BagWidget(QWidget):
         #  shown
         # self.progress_bar.setRange(0, 0)
         self.set_status_text.emit(f"Loading '{os.path.split(filename)[0]}' ...")
-        # progress_format = self.progress_bar.format()
-        # progress_text_visible = self.progress_bar.isTextVisible()
-        # self.progress_bar.setFormat("Loading %s" % filename)
-        # self.progress_bar.setTextVisible(True)
+        self._bag_loader.load(filename)
 
-        try:
-            bag = Rosbag2(filename)
-        except Exception as e:
-            qWarning(f"Loading '{filename.encode(errors='replace')}' failed due to: {e}")
-            self.set_status_text.emit(f"Loading '{filename}' failed due to: {e}")
+    def _bag_opened(self, bag, filename, error):
+        """Add a bag opened by the loader thread to the timeline."""
+        if self._closing:
+            return
+        if bag is None:
+            qWarning(f"Loading '{filename.encode(errors='replace')}' failed due to: {error}")
+            self.set_status_text.emit("Loading '%s' failed due to: %s" % (filename, error))
             return
 
         qDebug(f'Loading bag from metadata file "{filename}" Succeeded')
@@ -370,6 +431,7 @@ class BagWidget(QWidget):
             self._timeline.copy_region_to_bag(filename[0])
 
     def _set_status_text(self, text):
+        self._status_text = text
         if text:
             self.progress_bar.setFormat(text)
             self.progress_bar.setTextVisible(True)
@@ -400,15 +462,43 @@ class BagWidget(QWidget):
             return time.strftime('%b %d %Y %H:%M:%S',
                                  time.localtime(t_sec)) + '.%03d' % (t_nsec * 1e-9)
 
+    def _refresh_entry_loading_status(self):
+        self._entry_loading_refresh_pending = False
+        self._update_status_bar()
+
     def _update_status_bar(self):
-        if self._timeline._timeline_frame.playhead is None or \
-                self._timeline._timeline_frame.start_stamp is None:
-            return
         # TODO Figure out why this function is causing a "RuntimeError: wrapped
         # C/C++ object of %S has been deleted" on close if the playhead is moving
         try:
             # Background Process Status
-            self.progress_bar.setValue(self._timeline.background_progress)
+            background_progress = self._timeline.background_progress
+            with self._timeline.entry_load_lock:
+                entry_loads_in_progress = self._timeline.entry_loads_in_progress
+                entry_loading_started_time = self._timeline.entry_loading_started_time
+            # debounce to avoid flickering in the statusbar for very short loads
+            can_show_entry_loading = (
+                entry_loading_started_time is not None and
+                time.time() - entry_loading_started_time > 0.25)
+            if entry_loads_in_progress > 0 and not can_show_entry_loading and \
+                    not self._entry_loading_refresh_pending:
+                # nothing else may update the status bar once the debounce time is over
+                self._entry_loading_refresh_pending = True
+                QTimer.singleShot(300, self._refresh_entry_loading_status)
+            if self._status_text == '':
+                if background_progress > 0:
+                    self.progress_bar.setFormat('Indexing %p%')
+                    self.progress_bar.setTextVisible(True)
+                elif entry_loads_in_progress > 0 and can_show_entry_loading:
+                    self.progress_bar.setFormat(
+                        f'Messages to be loaded: {entry_loads_in_progress}')
+                    self.progress_bar.setTextVisible(True)
+                else:
+                    self.progress_bar.setTextVisible(False)
+            self.progress_bar.setValue(background_progress)
+
+            if self._timeline._timeline_frame.playhead is None or \
+                    self._timeline._timeline_frame.start_stamp is None:
+                return
 
             # Raw timestamp
             playhead_sec = bag_helper.to_sec(self._timeline._timeline_frame.playhead)
@@ -449,6 +539,8 @@ class BagWidget(QWidget):
     # Shutdown all members
 
     def shutdown_all(self):
+        self._closing = True
+        self._bag_loader.stop()
         self._timeline.handle_close()
 
     def update_size(self):

@@ -26,6 +26,7 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+from contextlib import contextmanager
 import threading
 import time
 from typing import Callable, Iterable, Iterator, Optional, Tuple, Union
@@ -86,6 +87,8 @@ class BagTimeline(QGraphicsScene):
         self._playhead_positions = {}  # topic -> (bag, position)
         self._message_loaders = {}
         self._messages_cvs = {}
+        # Increment on every playhead change, used by message loaders
+        self.playhead_generation = 0
         self._messages = {}  # topic -> (bag, msg_data)
         self._message_listener_threads = {}  # listener -> MessageListenerThread
         self._player = False
@@ -117,6 +120,13 @@ class BagTimeline(QGraphicsScene):
 
         self.background_progress = 0
         self.__closed = False
+        # Lockless snapshot of topic->datatype, rebuilt whenever bags or topics change.
+        self._topic_datatypes = {}
+
+        self.entry_load_lock = threading.Lock()
+        self.entry_loads_in_progress = 0
+        self.entry_loading_started_time = None
+        self._entry_load_signal_time = 0.0
 
         # Database settings
         self.serialization_format = 'cdr'
@@ -177,8 +187,7 @@ class BagTimeline(QGraphicsScene):
 
         self._timeline_frame._start_stamp = self._get_start_stamp()
         self._timeline_frame._end_stamp = self._get_end_stamp()
-        self._timeline_frame.topics = self._get_topics()
-        self._timeline_frame._topics_by_datatype = self._get_topics_by_datatype()
+        self._refresh_topic_info()
         # If this is the first bag, reset the timeline
         if self._timeline_frame._stamp_left is None:
             self._timeline_frame.reset_timeline()
@@ -202,14 +211,16 @@ class BagTimeline(QGraphicsScene):
 
         :return: first stamp in the bags, ''rclpy.time.Time''
         """
-        with self._bag_lock:
-            start_stamp = None
-            for bag in self._bags:
-                bag_start_stamp = bag.get_earliest_timestamp()
-                if bag_start_stamp is not None and \
-                        (start_stamp is None or bag_start_stamp < start_stamp):
-                    start_stamp = bag_start_stamp
-            return start_stamp
+        # This may run on the GUI thread while the index cache thread holds
+        # _bag_lock for the whole bag indexing, so iterate over a snapshot of
+        # the append-only bag list instead of taking the lock.
+        start_stamp = None
+        for bag in list(self._bags):
+            bag_start_stamp = bag.get_earliest_timestamp()
+            if bag_start_stamp is not None and \
+                    (start_stamp is None or bag_start_stamp < start_stamp):
+                start_stamp = bag_start_stamp
+        return start_stamp
 
     def _get_end_stamp(self):
         """
@@ -217,13 +228,13 @@ class BagTimeline(QGraphicsScene):
 
         :return: last stamp in the bags, ''rclpy.time.Time''
         """
-        with self._bag_lock:
-            end_stamp = None
-            for bag in self._bags:
-                bag_end_stamp = bag.get_latest_timestamp()
-                if bag_end_stamp is not None and (end_stamp is None or bag_end_stamp > end_stamp):
-                    end_stamp = bag_end_stamp
-            return end_stamp
+        # Lock-free like _get_start_stamp, see the comment there.
+        end_stamp = None
+        for bag in list(self._bags):
+            bag_end_stamp = bag.get_latest_timestamp()
+            if bag_end_stamp is not None and (end_stamp is None or bag_end_stamp > end_stamp):
+                end_stamp = bag_end_stamp
+        return end_stamp
 
     def _get_topics(self):
         """
@@ -231,12 +242,12 @@ class BagTimeline(QGraphicsScene):
 
         :return: sorted list of topic names, ''list(str)''
         """
-        with self._bag_lock:
-            topics = set()
-            for bag in self._bags:
-                for topic in bag.get_topics():
-                    topics.add(topic)
-            return sorted(topics)
+        # Lock-free like _get_start_stamp, see the comment there.
+        topics = set()
+        for bag in list(self._bags):
+            for topic in bag.get_topics():
+                topics.add(topic)
+        return sorted(topics)
 
     def _get_topics_by_datatype(self):
         """
@@ -244,12 +255,32 @@ class BagTimeline(QGraphicsScene):
 
         :return: dict of list of topics for each datatype, ''dict(datatype:list(topic))''
         """
-        with self._bag_lock:
-            topics_by_datatype = {}
-            for bag in self._bags:
-                for datatype, topics in bag.get_topics_by_type().items():
-                    topics_by_datatype.setdefault(datatype, []).extend(topics)
-            return topics_by_datatype
+        # Lock-free like _get_start_stamp, see the comment there.
+        topics_by_datatype = {}
+        for bag in list(self._bags):
+            for datatype, topics in bag.get_topics_by_type().items():
+                topics_by_datatype.setdefault(datatype, []).extend(topics)
+        return topics_by_datatype
+
+    def _refresh_topic_info(self):
+        """
+        Refresh the topic info shown by the timeline.
+
+        Updates the topics and topics-by-datatype maps of the timeline frame,
+        and rebuilds the lock-free {topic: datatype} snapshot used for painting
+        the timeline while bags are being indexed.
+        """
+        self._timeline_frame.topics = self._get_topics()
+        self._timeline_frame._topics_by_datatype = self._get_topics_by_datatype()
+
+        topic_datatypes = {}
+        for datatype, topics in self._timeline_frame._topics_by_datatype.items():
+            for topic in topics:
+                if topic in topic_datatypes and topic_datatypes[topic] != datatype:
+                    raise Exception('topic %s has multiple datatypes: %s and %s' %
+                                    (topic, topic_datatypes[topic], datatype))
+                topic_datatypes[topic] = datatype
+        self._topic_datatypes = topic_datatypes
 
     def get_datatype(self, topic):
         """
@@ -258,16 +289,7 @@ class BagTimeline(QGraphicsScene):
         :return: datatype associated with a topic, ''str''
         :raises: if there are multiple datatypes assigned to a single topic, ''Exception''
         """
-        with self._bag_lock:
-            datatype = None
-            for bag in self._bags:
-                bag_datatype = bag.get_topic_type(topic)
-                if datatype and bag_datatype and (bag_datatype != datatype):
-                    raise Exception('topic %s has multiple datatypes: %s and %s' %
-                                    (topic, datatype, bag_datatype))
-                if bag_datatype:
-                    datatype = bag_datatype
-            return datatype
+        return self._topic_datatypes.get(topic)
 
     def get_entries(self, topics: Optional[Union[str, Iterable[str]]],
                     start_stamp: Time, end_stamp: Time,
@@ -374,14 +396,14 @@ class BagTimeline(QGraphicsScene):
         :param topic: the topic to be accessed, ''str''
         :return: tuple of (bag, entry) corresponding to time t and topic, ''(rosbag2.bag, msg)''
         """
-        with self._bag_lock:
-            entry_bag, entry = None, None
+        entry_bag, entry = None, None
+        with self._message_loading(), self._bag_lock:
             for bag in self._bags:
                 bag_entry = bag.get_entry(t, topic)
                 if bag_entry and (not entry or bag_entry.timestamp > entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-            return entry_bag, entry
+        return entry_bag, entry
 
     def get_entry_before(self, t):
         """
@@ -390,14 +412,14 @@ class BagTimeline(QGraphicsScene):
         :param t: time, ''rclpy.time.Time''
         :return: tuple of (bag, entry) corresponding to time t, ''(rosbag2.bag, msg)''
         """
-        with self._bag_lock:
-            entry_bag, entry = None, None
+        entry_bag, entry = None, None
+        with self._message_loading(), self._bag_lock:
             for bag in self._bags:
                 bag_entry = bag.get_entry(t - Duration(nanoseconds=1))
                 if bag_entry and (not entry or bag_entry.timestamp < entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-            return entry_bag, entry
+        return entry_bag, entry
 
     def get_entry_after(self, t, topic=None):
         """
@@ -406,14 +428,14 @@ class BagTimeline(QGraphicsScene):
         :param t: time, ''rclpy.time.Time''
         :return: tuple of (bag, entry) corresponding to time t, ''(rosbag2.bag, msg)''
         """
-        with self._bag_lock:
-            entry_bag, entry = None, None
+        entry_bag, entry = None, None
+        with self._message_loading(), self._bag_lock:
             for bag in self._bags:
                 bag_entry = bag.get_entry_after(t, topic)
                 if bag_entry and (not entry or bag_entry.timestamp < entry.timestamp):
                     entry_bag, entry = bag, bag_entry
 
-            return entry_bag, entry
+        return entry_bag, entry
 
     def get_next_message_time(self):
         """
@@ -582,7 +604,7 @@ class BagTimeline(QGraphicsScene):
         self.stop_background_task()
 
     def read_message(self, bag, position, topic):
-        with self._bag_lock:
+        with self._message_loading(), self._bag_lock:
             return bag.get_entry(Time(nanoseconds=position), topic)
 
     # Zooming
@@ -783,8 +805,7 @@ class BagTimeline(QGraphicsScene):
             self._timeline_frame._end_stamp = t
 
         if not self._timeline_frame.topics or topic not in self._timeline_frame.topics:
-            self._timeline_frame.topics = self._get_topics()
-            self._timeline_frame._topics_by_datatype = self._get_topics_by_datatype()
+            self._refresh_topic_info()
 
             self._playhead_positions_cvs[topic] = threading.Condition()
             self._messages_cvs[topic] = threading.Condition()
@@ -805,6 +826,47 @@ class BagTimeline(QGraphicsScene):
         # that might otherwise have exceeded the bounds of the window
         self.reset_zoom()
 
+    def _notify_playhead_changed(self):
+        """Wake all message loaders so they recompute the position of the playhead."""
+        self.playhead_generation += 1
+        for cv in self._playhead_positions_cvs.values():
+            with cv:
+                cv.notify_all()
+
+    def notify_message_loading_started(self):
+        self._entry_loads_changed(1)
+
+    def notify_message_loading_finished(self):
+        self._entry_loads_changed(-1)
+
+    @contextmanager
+    def _message_loading(self):
+        """Count a message lookup as in progress, also if the lookup raises."""
+        self.notify_message_loading_started()
+        try:
+            yield
+        finally:
+            self.notify_message_loading_finished()
+
+    def _entry_loads_changed(self, delta):
+        with self.entry_load_lock:
+            was_loading = self.entry_loads_in_progress > 0
+            self.entry_loads_in_progress = max(0, self.entry_loads_in_progress + delta)
+            is_loading = self.entry_loads_in_progress > 0
+            if is_loading and not was_loading:
+                self.entry_loading_started_time = time.time()
+            elif not is_loading:
+                self.entry_loading_started_time = None
+            # Every message loader reports its lookups, which is a lot of updates on
+            # each move of the playhead. The status bar only has to know when the
+            # loading starts and ends; the count in between is refreshed at a low rate.
+            now = time.monotonic()
+            notify = was_loading != is_loading or now - self._entry_load_signal_time >= 0.1
+            if notify:
+                self._entry_load_signal_time = now
+        if notify:
+            self.status_bar_changed_signal.emit()
+
     # Views / listeners
     def add_view(self, topic, frame):
         self._views.append(frame)
@@ -819,8 +881,7 @@ class BagTimeline(QGraphicsScene):
             MessageListenerThread(self, topic, listener)
         # Notify the message listeners
         self._message_loaders[topic].reset()
-        with self._playhead_positions_cvs[topic]:
-            self._playhead_positions_cvs[topic].notify_all()
+        self._notify_playhead_changed()
 
         self.update()
 
