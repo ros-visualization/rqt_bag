@@ -44,6 +44,7 @@ class MessageLoaderThread(threading.Thread):
         self.topic = topic
 
         self.bag_playhead_position = None
+        self._seen_playhead_generation = timeline.playhead_generation
 
         self._message_cache_capacity = 50
         self._message_cache = {}
@@ -59,22 +60,33 @@ class MessageLoaderThread(threading.Thread):
 
     def run(self):
         while not self._stop_flag:
-            # Wait for a new entry
+            # Wait for the playhead to move
             cv = self.timeline._playhead_positions_cvs[self.topic]
             with cv:
-                while (self.topic not in self.timeline._playhead_positions) or \
-                        (self.bag_playhead_position ==
-                            self.timeline._playhead_positions[self.topic]):
+                while self.timeline.playhead_generation == self._seen_playhead_generation:
                     cv.wait()
                     if self._stop_flag:
                         return
-                bag, playhead_position = self.timeline._playhead_positions[self.topic]
+                self._seen_playhead_generation = self.timeline.playhead_generation
 
-            self.bag_playhead_position = (bag, playhead_position)
-
-            # Don't bother loading the message if there are no listeners
+            # Don't bother looking the message up if there are no listeners. A new
+            # listener resets this loader and wakes it up again.
             if not self.timeline.has_listeners(self.topic):
                 continue
+
+            # Resolve the position of the playhead on this topic.
+            playhead = self.timeline._timeline_frame.playhead
+            if playhead is None:
+                bag, playhead_position = None, None
+            else:
+                bag, entry = self.timeline.get_entry(playhead, self.topic)
+                playhead_position = entry.timestamp if entry is not None else None
+
+            if self.bag_playhead_position == (bag, playhead_position):
+                continue
+            self.bag_playhead_position = (bag, playhead_position)
+            with cv:
+                self.timeline._playhead_positions[self.topic] = (bag, playhead_position)
 
             # Load the message
             if playhead_position is None:
