@@ -269,6 +269,14 @@ class Rosbag2:
         else:
             topics = [topic] if topic is not None else []
 
+        # Crop the range to the bag time range
+        if t_start > self.get_latest_timestamp() or t_end < self.get_earliest_timestamp():
+            return 0
+        t_start = max(t_start, self.get_earliest_timestamp())
+        t_end = min(t_end, self.get_latest_timestamp())
+        if t_end == t_start:
+            return 0
+
         range_duration = t_end - t_start
         bag_duration = self.get_latest_timestamp() - self.get_earliest_timestamp()
         fraction = bag_helper.to_sec(range_duration) / bag_helper.to_sec(bag_duration)
