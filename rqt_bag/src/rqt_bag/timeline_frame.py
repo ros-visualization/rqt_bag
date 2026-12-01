@@ -411,12 +411,8 @@ class TimelineFrame(QGraphicsItem):
             if not topic_height:
                 topic_height = self._topic_font_height + self._topic_vertical_padding
 
-<<<<<<< HEAD
-            self._history_bounds[topic] = (self._history_left, y, self._history_width, topic_height)
-=======
             self._history_bounds[topic] = (new_history_left, y,
                                            new_history_width, topic_height)
->>>>>>> 13fe400 (Fix clicks into timeline right after rqt_bag is started (#237))
 
             y += topic_height
 
