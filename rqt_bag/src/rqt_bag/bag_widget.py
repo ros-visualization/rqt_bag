@@ -38,13 +38,8 @@ from ament_index_python import get_resource
 from rclpy import logging
 
 from python_qt_binding import loadUi
-<<<<<<< HEAD
 from python_qt_binding.QtCore import qDebug, QFileInfo, Qt, qWarning, Signal
-from python_qt_binding.QtGui import QIcon, QResizeEvent
-=======
-from python_qt_binding.QtCore import qDebug, Qt, qWarning, Signal
 from python_qt_binding.QtGui import QIcon
->>>>>>> 13fe400 (Fix clicks into timeline right after rqt_bag is started (#237))
 from python_qt_binding.QtWidgets import QFileDialog, QGraphicsView, QWidget
 
 from rqt_bag import bag_helper
@@ -446,16 +441,4 @@ class BagWidget(QWidget):
         self._timeline.handle_close()
 
     def update_size(self):
-<<<<<<< HEAD
-        self._resizeEvent(QResizeEvent(self.size(), self.size()))
-=======
         self._update_scene_rect()
-
-    def on_mousewheel(self, event):
-        # scroll -> scroll the page up and down
-        # ctrl+scroll -> zoom-in or zoom out timeline
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self._timeline._timeline_frame.on_mousewheel(event)
-        else:
-            BagGraphicsView.wheelEvent(self.graphics_view, event)
->>>>>>> 13fe400 (Fix clicks into timeline right after rqt_bag is started (#237))
