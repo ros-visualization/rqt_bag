@@ -39,7 +39,7 @@ from rclpy import logging
 
 from python_qt_binding import loadUi
 from python_qt_binding.QtCore import qDebug, QFileInfo, Qt, qWarning, Signal
-from python_qt_binding.QtGui import QIcon, QResizeEvent
+from python_qt_binding.QtGui import QIcon
 from python_qt_binding.QtWidgets import QFileDialog, QGraphicsView, QWidget
 
 from rqt_bag import bag_helper
@@ -51,8 +51,19 @@ import yaml
 
 class BagGraphicsView(QGraphicsView):
 
+    resized = Signal()
+
     def __init__(self, parent=None):
         super(BagGraphicsView, self).__init__()
+
+    def resizeEvent(self, event):
+        # QAbstractScrollArea::resizeEvent() is what recomputes the scroll bar
+        # ranges from the new viewport size, so it has to run before the scene
+        # rect is adjusted in reaction to the signal below. Swallowing the event
+        # instead leaves the ranges at the values of the previous (larger)
+        # viewport, which makes the bottom of the timeline unreachable.
+        super(BagGraphicsView, self).resizeEvent(event)
+        self.resized.emit()
 
 
 class BagWidget(QWidget):
@@ -84,7 +95,7 @@ class BagWidget(QWidget):
         self._timeline = BagTimeline(context, publish_clock)
         self.graphics_view.setScene(self._timeline)
 
-        self.graphics_view.resizeEvent = self._resizeEvent
+        self.graphics_view.resized.connect(self._update_scene_rect)
         self.graphics_view.setMouseTracking(True)
 
         self.play_icon = QIcon.fromTheme('media-playback-start')
@@ -145,6 +156,10 @@ class BagWidget(QWidget):
         self._recording = False
 
         self._timeline.status_bar_changed_signal.connect(self._update_status_bar)
+        # the timeline only calculates its own bounds while it is drawn, so it has to report
+        # them back. the update is queued to leave the current paint event alone
+        self._timeline.timeline_height_changed.connect(
+            self._update_scene_rect, Qt.ConnectionType.QueuedConnection)
         self.set_status_text.connect(self._set_status_text)
 
     def graphics_view_on_key_press(self, event):
@@ -188,14 +203,14 @@ class BagWidget(QWidget):
 
         event.accept()
 
-    def _resizeEvent(self, event):
+    def _update_scene_rect(self):
         # TODO The -2 allows a buffer zone to make sure the scroll bars do not
         # appear when not needed. # On some systems (Lucid) this doesn't function
         # properly # need to look at a method to determine the maximum size of the
         # scene that # will maintain a proper no scrollbar fit in the view.
         self.graphics_view.scene().setSceneRect(
             0, 0, self.graphics_view.width() - 2,
-            max(self.graphics_view.height() - 2, self._timeline._timeline_frame._history_bottom))
+            max(self.graphics_view.height() - 2, self._timeline._timeline_frame.scene_height))
 
     def _handle_publish_clicked(self, checked):
         self._timeline.set_publishing_state(checked)
@@ -426,4 +441,4 @@ class BagWidget(QWidget):
         self._timeline.handle_close()
 
     def update_size(self):
-        self._resizeEvent(QResizeEvent(self.size(), self.size()))
+        self._update_scene_rect()
