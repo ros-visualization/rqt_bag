@@ -494,10 +494,10 @@ class BagTimeline(QGraphicsScene):
         self.background_task = None
 
     def copy_region_to_bag(self, filename):
-        if len(self._bags) > 0:
-            self._export_region(filename, self._timeline_frame.topics,
-                                self._timeline_frame.play_region[0],
-                                self._timeline_frame.play_region[1])
+        start_stamp, end_stamp = self._timeline_frame.play_region
+        # There is nothing to copy when none of the loaded bags has messages
+        if len(self._bags) > 0 and start_stamp is not None and end_stamp is not None:
+            self._export_region(filename, self._timeline_frame.topics, start_stamp, end_stamp)
 
     def _export_region(self, path, topics, start_stamp, end_stamp):
         """
@@ -942,12 +942,18 @@ class BagTimeline(QGraphicsScene):
 
     def navigate_previous(self):
         self.navigate_stop()
+        if self._timeline_frame.playhead is None:
+            # None of the loaded bags has messages
+            return
         self._timeline_frame.playhead = self.get_previous_message_time()
         self.last_playhead = self._timeline_frame.playhead
 
     def navigate_next(self):
         self.navigate_stop()
         previous_playhead = self._timeline_frame.playhead
+        if previous_playhead is None:
+            # None of the loaded bags has messages
+            return
         self._timeline_frame.playhead = self.get_next_message_time()
         self.last_playhead = self._timeline_frame.playhead
         if self._player:
