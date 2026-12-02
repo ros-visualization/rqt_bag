@@ -47,6 +47,19 @@ def to_sec(t):
     return float(result)
 
 
+def progress_percent(num_entries: int, estimated_num_entries: int) -> int:
+    """
+    Get how much of an estimated number of entries has been processed.
+
+    :param num_entries: number of entries processed so far
+    :param estimated_num_entries: estimated total number of entries, which may be too low
+    :returns: progress in percent, between 0 and 100
+    """
+    if estimated_num_entries <= 0:
+        return 100
+    return min(100, int(100.0 * num_entries / estimated_num_entries))
+
+
 def rpy_from_quaternion(x: float, y: float, z: float, w: float) -> Tuple[float, float, float]:
     """
     Convert quaternion to roll, pitch, yaw.
