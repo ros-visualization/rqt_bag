@@ -279,6 +279,11 @@ class TimelineFrame(QGraphicsItem):
         return self._history_left + self._history_width
 
     @property
+    def scene_height(self):
+        """Total height the timeline occupies, bottom margin included."""
+        return self._history_bottom + self._margin_bottom
+
+    @property
     def has_selected_region(self):
         return self._selected_left is not None and self._selected_right is not None
 
@@ -389,8 +394,6 @@ class TimelineFrame(QGraphicsItem):
                             self._topic_name_spacing + max_topic_name_width +
                             self._topic_name_spacing)
         new_history_width = self._scene_width - new_history_left - self._margin_right
-        self._history_left = new_history_left
-        self._history_width = new_history_width
 
         # Calculate the bounds for each topic
         self._history_bounds = {}
@@ -406,14 +409,32 @@ class TimelineFrame(QGraphicsItem):
             if not topic_height:
                 topic_height = self._topic_font_height + self._topic_vertical_padding
 
-            self._history_bounds[topic] = (self._history_left, y,
-                                           self._history_width, topic_height)
+            self._history_bounds[topic] = (new_history_left, y,
+                                           new_history_width, topic_height)
 
             y += topic_height
 
         new_history_bottom = max([y + h for (_, y, _, h) in self._history_bounds.values()]) - 1
-        if new_history_bottom != self._history_bottom:
-            self._history_bottom = new_history_bottom
+
+        # The bounding rect of this item is built from the bounds calculated above, so the
+        # scene has to be told about the change before they are applied. Without it the
+        # scene keeps using the geometry it has cached for this item, which makes it drop
+        # every mouse event outside of that stale region (e.g. all clicks into a timeline
+        # that has just been loaded into an already visible window).
+        if (new_history_left != self._history_left or
+                new_history_width != self._history_width or
+                new_history_bottom != self._history_bottom):
+            self.prepareGeometryChange()
+        height_changed = new_history_bottom != self._history_bottom
+
+        self._history_left = new_history_left
+        self._history_width = new_history_width
+        self._history_bottom = new_history_bottom
+
+        if height_changed:
+            # widgets that size themselves after the timeline (e.g. its scroll range)
+            # cannot notice this themselves, as the layout only runs while drawing
+            self.scene().timeline_height_changed.emit()
 
     def _draw_topic_histories(self, painter):
         """
