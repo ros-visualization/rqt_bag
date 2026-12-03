@@ -37,9 +37,11 @@ from ament_index_python import get_resource
 from rclpy import logging
 
 from python_qt_binding import loadUi
-from python_qt_binding.QtCore import qDebug, QObject, Qt, QTimer, qWarning, Signal
+from python_qt_binding.QtCore import qDebug, QObject, QSettings, Qt, QTimer, qWarning, Signal
 from python_qt_binding.QtGui import QIcon
 from python_qt_binding.QtWidgets import QFileDialog, QGraphicsView, QWidget
+from qt_gui.settings import Settings
+from qt_gui.settings_proxy import SettingsProxy
 
 from rqt_bag import bag_helper
 from .bag_timeline import BagTimeline
@@ -78,6 +80,13 @@ class BagLoader(QObject):
     def __init__(self):
         super(BagLoader, self).__init__()
         self._filenames = queue.Queue()
+
+        qsettings = QSettings(
+            QSettings.Format.IniFormat, QSettings.Scope.UserScope, 'ros.org', 'rqt_gui')
+        settings = Settings(SettingsProxy(qsettings), 'plugin_manager')
+        self._bag_index_settings = (
+            settings.get_settings('discovery_data').get_settings('rqt_bag_index'))
+
         # Opening a bag cannot be interrupted. A daemon thread can be left behind
         # when the widget is closed in the middle of it.
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -99,7 +108,7 @@ class BagLoader(QObject):
                 return
             bag, error = None, None
             try:
-                bag = Rosbag2(filename)
+                bag = Rosbag2(filename, index_cache_settings=self._bag_index_settings)
             except Exception as ex:
                 error = str(ex)
             try:

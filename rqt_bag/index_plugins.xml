@@ -1,0 +1,13 @@
+<library path="src">
+  <class name="SQLiteIndexPlugin" type="rqt_bag.sqlite_index.SQLiteIndexPlugin" base_class_type="rqt_bag::BagIndexPlugin">
+    <description>
+      Fast index for SQLite bags.
+    </description>
+  </class>
+
+  <class name="McapIndexPlugin" type="rqt_bag.mcap_index.McapIndexPlugin" base_class_type="rqt_bag::BagIndexPlugin">
+    <description>
+      Fast index for MCAP bags.
+    </description>
+  </class>
+</library>
