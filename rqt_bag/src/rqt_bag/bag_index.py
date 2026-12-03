@@ -32,8 +32,10 @@
 """
 Storage-independent message index of a bag.
 
-rqt_bag needs the list of message timestamps to draw the topic histories and to
-move the playhead. Reading them through a storage plugin means reading
+rqt_bag needs two things from a bag very often and for every one of its
+topics: the list of message timestamps (to draw the topic histories and to
+move the playhead), and occasionally the payload of one specific message (to
+display or publish it). Reading them through a storage plugin means reading
 the message payloads, which is slow.
 
 Supported storage backends may provide a message index that supports querying
@@ -117,6 +119,10 @@ class BagIndex(abc.ABC):
     def _timestamps(self, topic: str) -> Sequence[int]:
         """Return the timestamps of a topic, sorted ascending, in nanoseconds. Should be cached."""
 
+    @abc.abstractmethod
+    def _message_at(self, topic: str, position: int) -> bytes:
+        """Return the serialized payload of the message at the given valid position."""
+
     def close(self) -> None:
         """Release whatever the backend holds open; may be called more than once."""
 
@@ -162,6 +168,11 @@ class BagIndex(abc.ABC):
         position = bisect_right(stamps, timestamp_ns)
         return position if position < len(stamps) else None
 
+    def _entry_at(self, topic: str, position: int | None) -> tuple[bytes, int] | None:
+        if position is None:
+            return None
+        return self._message_at(topic, position), self._timestamps(topic)[position]
+
     def timestamp_at_or_before(self, topic: str, timestamp_ns: int) -> int | None:
         """Return the timestamp of the last message at or before the timestamp."""
         position = self._position_at_or_before(topic, timestamp_ns)
@@ -189,6 +200,28 @@ class BagIndex(abc.ABC):
             if stamp is not None and (earliest is None or stamp < earliest[0]):
                 earliest = stamp, topic
         return earliest
+
+    def entry_at_or_before(self, topic: str, timestamp_ns: int) -> tuple[bytes, int] | None:
+        """Return (payload, timestamp) of the last message at or before the timestamp."""
+        return self._entry_at(topic, self._position_at_or_before(topic, timestamp_ns))
+
+    def entry_after(self, topic: str, timestamp_ns: int) -> tuple[bytes, int] | None:
+        """Return (payload, timestamp) of the first message after the timestamp."""
+        return self._entry_at(topic, self._position_after(topic, timestamp_ns))
+
+    def entry_at(self, topic: str, timestamp_ns: int) -> tuple[bytes, int] | None:
+        """Return (payload, timestamp) of the message with exactly this timestamp."""
+        position = self._position_at_or_before(topic, timestamp_ns)
+        if position is None or self._timestamps(topic)[position] != timestamp_ns:
+            return None
+        return self._entry_at(topic, position)
+
+    def message_at(self, topic: str, timestamp_ns: int) -> bytes | None:
+        """Return the payload of the message with exactly this timestamp."""
+        position = self._position_at_or_before(topic, timestamp_ns)
+        if position is None or self._timestamps(topic)[position] != timestamp_ns:
+            return None
+        return self._message_at(topic, position)
 
     def __enter__(self) -> Self:
         return self

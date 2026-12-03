@@ -241,22 +241,29 @@ class Rosbag2:
             self._logger.warning('get_entry - ' + WRITE_ONLY_MSG)
             return None
 
-        stamp = timestamp.nanoseconds
-
         index = self._get_index()
         if index is not None:
             if topic:
                 if topic in index:
-                    hit = index.timestamp_at_or_before(topic, stamp)
+                    hit = index.entry_at_or_before(topic, timestamp.nanoseconds)
                     if hit is not None:
-                        stamp = hit
+                        data, entry_timestamp = hit
+                        return Entry(topic, data, entry_timestamp)
+                else:
+                    # The index knows every message of the bag: a topic it does not
+                    # list holds no message here, no need to read the bag to learn that.
+                    return None
             else:
-                hit = index.any_timestamp_at_or_before(stamp)
+                hit = index.any_timestamp_at_or_before(timestamp.nanoseconds)
                 if hit is not None:
-                    stamp, topic = hit
+                    entry_timestamp, topic = hit
+                    data = index.entry_at(topic, entry_timestamp)
+                    return Entry(topic, data, entry_timestamp)
+                else:
+                    return None
 
         self.reader.set_read_order(rosbag2_py.ReadOrder(reverse=True))
-        self.reader.seek(stamp)
+        self.reader.seek(timestamp.nanoseconds)
 
         # Set filter for topic of string type
         if topic:
@@ -274,22 +281,29 @@ class Rosbag2:
             self._logger.warning('get_entry_after - ' + WRITE_ONLY_MSG)
             return None
 
-        stamp = timestamp.nanoseconds + 1
-
         index = self._get_index()
         if index is not None:
             if topic:
                 if topic in index:
-                    hit = index.timestamp_after(topic, stamp)
+                    hit = index.entry_after(topic, timestamp.nanoseconds)
                     if hit is not None:
-                        stamp = hit
+                        data, entry_timestamp = hit
+                        return Entry(topic, data, entry_timestamp)
+                else:
+                    # The index knows every message of the bag: a topic it does not
+                    # list holds no message here, no need to read the bag to learn that.
+                    return None
             else:
-                hit = index.any_timestamp_after(stamp)
+                hit = index.any_timestamp_after(timestamp.nanoseconds)
                 if hit is not None:
-                    stamp, topic = hit
+                    entry_timestamp, topic = hit
+                    data = index.entry_at(topic, entry_timestamp)
+                    return Entry(topic, data, entry_timestamp)
+                else:
+                    return None
 
         self.reader.set_read_order(rosbag2_py.ReadOrder(reverse=False))
-        self.reader.seek(stamp)
+        self.reader.seek(timestamp.nanoseconds + 1)
 
         # Set filter for topic of string type
         if topic:

@@ -51,6 +51,7 @@ _SELECT_TOPICS = 'SELECT id, name FROM topics'
 # The timestamp column is indexed, so this walks the index and never reads a
 # payload; messages of one topic come out sorted.
 _SELECT_MESSAGES = 'SELECT topic_id, timestamp, ROWID FROM messages ORDER BY timestamp'
+_SELECT_MESSAGE = 'SELECT data FROM messages WHERE ROWID = ?'
 
 
 class SqliteIndexError(BagIndexError):
@@ -120,6 +121,13 @@ class _SqliteFile:
                     f'unknown topic {topic_id}')
             self.entries.setdefault(name, []).append((timestamp, rowid))
 
+    def read_message(self, rowid: int):
+        """Return the serialized payload of the message with the given row id."""
+        rows = self._query(_SELECT_MESSAGE, (rowid,))
+        if not rows or rows[0][0] is None:
+            raise SqliteIndexError(f'{self.path}: message {rowid} not found')
+        return bytes(rows[0][0])
+
 
 class SQLiteIndex(BagIndex):
     """
@@ -186,6 +194,11 @@ class SQLiteIndex(BagIndex):
     @override
     def _timestamps(self, topic) -> Sequence[int]:
         return self._stamps.get(topic, ())
+
+    @override
+    def _message_at(self, topic: str, position: int) -> bytes:
+        file_index = self._which[topic][position]
+        return self.files[file_index].read_message(self._rowids[topic][position])
 
 
 class SQLiteIndexPlugin(BagIndexPlugin):

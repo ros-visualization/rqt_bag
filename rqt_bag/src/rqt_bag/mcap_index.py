@@ -316,6 +316,61 @@ class _McapFile:
                     entries.append(_IndexEntry(timestamp, chunk_index, offset))
         self.topic_entries = topic_entries
 
+    def _read_chunk_records(self, chunk_index: int) -> bytes:
+        """
+        Return the (decompressed) records region of a chunk, caching recent chunks.
+
+        :raises McapIndexError: if the chunk record is invalid
+        """
+        with self._lock:
+            records = self._chunk_cache.get(chunk_index)
+        if records is not None:
+            return records
+
+        chunk = self.chunks[chunk_index]
+        # Chunk record: opcode, length, message start/end times, uncompressed
+        # size, CRC of the uncompressed records, compression string
+        # (length-prefixed), records length, then the records themselves.
+        header = self._read_at(chunk.start, 9 + 8 + 8 + 8 + 4 + 4 + 8 + 8)
+        if Opcode(header[0]) != Opcode.CHUNK:
+            raise McapIndexError(f'{self.path}: invalid chunk record')
+        offset = 9 + 8 + 8
+        offset += 8  # uncompressed size, validated below against the records
+        offset += 4  # CRC of the uncompressed records
+        compression, offset = _UNPACK_STRING(header, offset, 8)
+        _, offset, records = self._read_sized_buffer(
+            chunk.start + offset, max_data_offset=chunk.start + chunk.length)
+        if compression == 'zstd':
+            records = _zstd_decompress(records)
+        elif compression not in ('', 'none'):
+            raise McapIndexError(f'{self.path}: unsupported chunk compression {compression!r}')
+
+        with self._lock:
+            self._chunk_cache[chunk_index] = records
+            self._chunk_cache_order.append(chunk_index)
+            while len(self._chunk_cache_order) > CHUNK_CACHE_SIZE:
+                self._chunk_cache.pop(self._chunk_cache_order.pop(0), None)
+        return records
+
+    def read_message(self, chunk_index: int, offset: int) -> bytes:
+        """Return the payload of the message at the given chunk-relative offset."""
+        records = self._read_chunk_records(chunk_index)
+        if offset + 9 + 22 > len(records):
+            raise McapIndexError(f'{self.path}: message offset out of chunk bounds')
+        if Opcode(records[offset]) != Opcode.MESSAGE:
+            raise McapIndexError(f'{self.path}: message offset does not point at a message')
+        length: int = _UNPACK_U64(records, offset + 1)[0]
+        payload_start = offset + 9 + 22
+        payload_end = payload_start + length - 22
+        if payload_end > len(records) or payload_end < payload_start:
+            raise McapIndexError(f'{self.path}: message length out of chunk bounds')
+        payload = records[payload_start:payload_end]
+        if payload[:4] == ZSTD_MAGIC:
+            # Bags recorded with per-message compression store the compressed
+            # payload directly in the chunk records.
+            payload = _zstd_decompress(payload)
+        return payload
+
 
 class McapIndex(BagIndex):
     """
@@ -391,10 +446,18 @@ class McapIndex(BagIndex):
     def _timestamps(self, topic: str) -> Sequence[int]:
         return self._stamps.get(topic, ())
 
+    @override
+    def _message_at(self, topic: str, position: int) -> bytes:
+        where = self._where[topic][position]
+        offset = self._offsets[topic][position]
+        file_index = where >> 32
+        chunk_index = where & 0xFFFFFFFF
+        return self.files[file_index].read_message(chunk_index, offset)
+
 
 class McapIndexPlugin(BagIndexPlugin):
     """Plugin for indexing MCAP files."""
-
+    
     @override
     def get_plugin_class(self) -> type[BagIndex]:
         return McapIndex
