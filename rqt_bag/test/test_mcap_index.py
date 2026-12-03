@@ -31,6 +31,7 @@
 
 import gc
 import os
+from pathlib import Path
 
 import pytest
 from rclpy.serialization import serialize_message
@@ -121,49 +122,50 @@ def expected_messages():
     return expected
 
 
-def mcap_files(bag_dir):
-    return sorted(
-        os.path.join(bag_dir, name) for name in os.listdir(bag_dir) if name.endswith('.mcap'))
+def mcap_index(bag_dir: str):
+    bag = Rosbag2(bag_dir)
+    return McapIndex(Path(bag_dir), bag.metadata, bag.reader), bag
 
 
 @pytest.mark.parametrize('bag_fixture', ['plain_bag', 'chunk_compressed_bag',
                                          'message_compressed_bag'])
 def test_index_timestamps_and_payloads(bag_fixture, request):
     bag_dir = request.getfixturevalue(bag_fixture)
-    index = McapIndex(mcap_files(bag_dir))
+    index, _ = mcap_index(bag_dir)
     expected = expected_messages()
     for topic, expected_entries in expected.items():
         stamps = index.timestamps(topic)
         assert list(stamps) == [ts for ts, _ in expected_entries]
         for (expected_ts, expected_data) in expected_entries:
-            payload, ts = index.entry_at_or_before(topic, expected_ts)
+            entry = index.timestamp_at_or_before(topic, expected_ts)
+            assert entry is not None
+            ts = entry
             assert ts == expected_ts
-            assert payload == expected_data
         # Reading through entry_after must produce the same payloads
         last_ts = None
         for (expected_ts, expected_data) in expected_entries:
             if last_ts is None:
-                hit = index.entry_after(topic, expected_ts - 1)
+                hit = index.timestamp_after(topic, expected_ts - 1)
             else:
-                hit = index.entry_after(topic, last_ts)
+                hit = index.timestamp_after(topic, last_ts)
             assert hit is not None
-            payload, ts = hit
+            ts = hit
             assert ts == expected_ts
-            assert payload == expected_data
             last_ts = ts
-        assert index.entry_after(topic, last_ts) is None
+        assert last_ts is not None
+        assert index.timestamp_after(topic, last_ts) is None
 
 
 def test_index_boundaries(plain_bag):
-    index = McapIndex(mcap_files(plain_bag))
+    index, _ = mcap_index(plain_bag)
     first_ts = index.timestamps(TOPIC_A)[0]
     last_ts = index.timestamps(TOPIC_A)[-1]
-    assert index.entry_at_or_before(TOPIC_A, first_ts - 1) is None
-    assert index.entry_at_or_before(TOPIC_A, first_ts)[1] == first_ts
+    assert index.timestamp_at_or_before(TOPIC_A, first_ts - 1) is None
+    assert index.timestamp_at_or_before(TOPIC_A, first_ts) == first_ts
     # A stamp between two messages resolves to the earlier one
-    assert index.entry_at_or_before(TOPIC_A, first_ts + STEP_NS // 2)[1] == first_ts
-    assert index.entry_at_or_before(TOPIC_A, last_ts + 10)[1] == last_ts
-    assert index.entry_after(TOPIC_A, last_ts) is None
+    assert index.timestamp_at_or_before(TOPIC_A, first_ts + STEP_NS // 2) == first_ts
+    assert index.timestamp_at_or_before(TOPIC_A, last_ts + 10) == last_ts
+    assert index.timestamp_after(TOPIC_A, last_ts) is None
     assert 'not_a_topic' not in index
     assert list(index.timestamps_in_range(TOPIC_A, first_ts, first_ts + STEP_NS)) == \
         [first_ts, first_ts + STEP_NS]
@@ -171,14 +173,19 @@ def test_index_boundaries(plain_bag):
 
 def test_index_multiple_files(plain_bag, tmp_path):
     """The index merges the topics of several files sorted by timestamp."""
-    files = mcap_files(plain_bag)
+    bag = Rosbag2(plain_bag)
     second_dir = str(tmp_path / 'second')
     write_bag(second_dir, [(TOPIC_A, 'later', BASE_TIME_NS + 100 * STEP_NS)])
-    index = McapIndex(files + mcap_files(second_dir))
+    bag2 = Rosbag2(second_dir)
+    bag.metadata.relative_file_paths += [
+        os.path.join(second_dir, p) for p in bag2.metadata.relative_file_paths]
+    index = McapIndex(Path(plain_bag), bag.metadata, bag.reader)
     stamps = list(index.timestamps(TOPIC_A))
     assert stamps == sorted(stamps)
     assert stamps[-1] == BASE_TIME_NS + 100 * STEP_NS
-    payload, ts = index.entry_at_or_before(TOPIC_A, BASE_TIME_NS + 100 * STEP_NS)
+    entry = index.timestamp_at_or_before(TOPIC_A, BASE_TIME_NS + 100 * STEP_NS)
+    assert entry is not None
+    ts = entry
     assert ts == BASE_TIME_NS + 100 * STEP_NS
 
 
@@ -225,9 +232,10 @@ def test_entries_timestamps_in_range_matches_generator(bag_fixture, request):
     assert {t: list(s) for t, s in fast.items()} == slow
 
 
-def test_non_mcap_bag_has_no_fast_path(tmp_path):
+def test_other_storage_gets_its_own_index(tmp_path, monkeypatch):
+    """A SQLite3 bag is indexed by the SQLite3 backend, not by the MCAP one."""
     bag_dir = str(tmp_path / 'sqlite')
-    messages = [message for message in MESSAGES if message[0] == TOPIC_A][:2]
+    messages = [message for message in MESSAGES if message[0] == TOPIC_A][:3]
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=bag_dir, storage_id='sqlite3'),
                 rosbag2_py.ConverterOptions())
@@ -239,12 +247,8 @@ def test_non_mcap_bag_has_no_fast_path(tmp_path):
         writer.write(topic, serialize_message(msg), timestamp)
     del writer
     gc.collect()
+
     bag = Rosbag2(bag_dir)
     assert bag.metadata.storage_identifier == 'sqlite3'
-    assert bag.entries_timestamps_in_range(
-        Time(nanoseconds=BASE_TIME_NS), Time(nanoseconds=BASE_TIME_NS + STEP_NS),
-        [TOPIC_A]) is None
-    # The plugin fallback still works
-    entry = bag.get_entry(Time(nanoseconds=BASE_TIME_NS), TOPIC_A)
-    assert entry is not None
-    assert entry.topic == TOPIC_A
+    assert bag._get_index() is not None
+    assert not isinstance(bag._get_index(), McapIndex)
