@@ -87,8 +87,10 @@ def get_index_plugin_classes(
     """
     global _index_plugin_classes
 
-    if os.environ.get(DISABLE_INDEX_ENVIRONMENT_VARIABLE) not in (None, '', '0', 'False', 'false'):
-        logging.get_logger('rqt_bag.Rosbag2').debug('index usage disabled by env var')
+    disable_var_value = os.environ.get(DISABLE_INDEX_ENVIRONMENT_VARIABLE)
+    if disable_var_value not in (None, '', '0', 'False', 'false'):
+        logging.get_logger('rqt_bag.Rosbag2').debug(
+            f'index usage disabled by {DISABLE_INDEX_ENVIRONMENT_VARIABLE}={disable_var_value}')
         return []
 
     if _index_plugin_classes is None or reload:
@@ -185,7 +187,8 @@ class Rosbag2:
             declined: list[str] = []
             for index_class in self._index_plugin_classes:
                 if not index_class.is_bag_supported(bag_path, self.metadata):
-                    declined.append(f'{index_class.__name__}: unsupported storage')
+                    declined.append(f'{index_class.__name__}: unsupported storage '
+                                    f'{self.metadata.storage_identifier!r}')
                     continue
                 try:
                     self._logger.info(

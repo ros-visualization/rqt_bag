@@ -317,9 +317,8 @@ def test_index_chunk_batches(multi_chunk_bag, monkeypatch):
     def build(batch_size):
         monkeypatch.setattr('rqt_bag.mcap_index.INDEX_FLUSH_CHUNKS', batch_size)
         index, _ = mcap_index(multi_chunk_bag)
-        return {topic: (list(index.timestamps(topic)), list(index._where[topic]),
-                        list(index._offsets[topic]))
-                for topic in index.topics()}
+        return {topic: (list(index.timestamps(topic)), list(locations), list(offsets))
+                for topic, (_, locations, offsets) in index._topics.items()}
 
     assert build(1) == build(2) == build(1 << 30)
 
