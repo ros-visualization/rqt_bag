@@ -48,10 +48,13 @@ import abc
 from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from enum import auto, Enum
 from itertools import pairwise
 from pathlib import Path
-from typing import Callable, Self, Sequence, SupportsInt
+import time
+from typing import Callable, override, Self, Sequence, SupportsInt
 
+from rclpy import logging
 from rosbag2_py import BagMetadata, SequentialCompressionReader, SequentialReader
 
 from rqt_bag.zstd import decompress, has_zstd, is_zstd_compressed, unavailable_reason, ZstdError
@@ -297,7 +300,24 @@ one topic, as parallel arrays. The positions used by the queries of
 :class:`BagIndex` are indices into these arrays.
 
 Implementations are not forced to use this representation, but most of them will use it.
+
+A location addresses a message within the file it was written to: the index of
+that file in the bag is in its high bits and the location the storage of the bag
+uses to find the message within the file in its low ones, see
+:func:`unpack_message_location`.  The offsets are opaque to this module as well:
+they are handed back to :meth:`ArrayBackedIndexFile.read_message` together with the location.
 """
+
+LOCATION_BITS = 32
+"""Number of bits of a packed message location that address the file."""
+
+MAX_LOCATIONS_PER_FILE = 1 << LOCATION_BITS
+"""Number of distinct locations a single file of a bag can address."""
+
+
+def unpack_message_location(location: int) -> tuple[int, int]:
+    """Split a message location into the index of its file and its place in that file."""
+    return location >> LOCATION_BITS, location & (MAX_LOCATIONS_PER_FILE - 1)
 
 
 def array_from_bytes(data: bytes) -> array[int]:
@@ -377,3 +397,270 @@ def _is_sorted(stamps: array[int]) -> bool:
     # pairwise() does not copy the array and all() gives up on the first pair out
     # of order, which happens early for the topics that do need sorting
     return all(later >= earlier for earlier, later in pairwise(stamps))
+
+
+class ArrayBackedIndexFile(abc.ABC):
+    """
+    One file of a bag that an :class:`ArrayBackedIndex` indexes and reads from.
+
+    The file knows how to list the messages it holds without reading their
+    payloads, and how to read the payload of one of them once the index says
+    which one is wanted.
+
+    Implementations must be safe to use from several threads at once.
+    """
+
+    @abc.abstractmethod
+    def parse_message_indexes(
+        self,
+        file_index: int,
+        progress_cb: Callable[[int], None] | None = None,
+    ) -> dict[str, MessageIndexArrayData]:
+        """
+        Read the location of every message of this file, per topic.
+
+        :param file_index: index of this file in the bag, to pack into the
+            location of every message of `MessageIndexArrayData`
+        :param progress_cb: callback to report the progress of this file to, if
+            the file can tell how far it is
+        :return: the arrays of every topic that holds a message in this file, in
+            the order the messages appear in the file
+        :raises BagIndexError: if the file holds no valid message index
+        """
+
+    @abc.abstractmethod
+    def read_message(self, location: int, offset: int) -> bytes:
+        """
+        Return the serialized payload of the message at that location.
+
+        :param location: the place within this file the message index reported,
+            with the index of the file already stripped off
+        :param offset: the offset the message index reported with that location
+        :raises BagIndexError: if the message cannot be read
+        """
+
+    @abc.abstractmethod
+    def close(self) -> None:
+        """Release whatever the file holds open; may be called more than once."""
+
+    @property
+    def progress_weight(self) -> float:
+        """
+        Estimate the time spent in :meth:`parse_message_indexes` for this file.
+
+        The number does not need to be normalized, but all files should use the same scale.
+        """
+        return 1.0
+
+
+class ArrayBackedIndex[IndexFileType: ArrayBackedIndexFile](BagIndex):
+    """
+    Bag index that keeps the messages of every topic in parallel arrays.
+
+    An implementation reads, once and per file of the bag, the timestamp and the
+    location of every message the file holds (:class:`ArrayBackedIndexFile`), and hands the
+    arrays to this class. This class merges the arrays of the files of a bag into
+    one sorted set of arrays per topic, which is what answers the queries of
+    :class:`BagIndex`, and forwards the payload reads of the messages to the file
+    each message is in.
+
+    An implementation therefore only has to say what it indexes and how a file of
+    it is opened: :meth:`is_bag_supported`, :meth:`_get_relevant_paths` and
+    :meth:`_open_file`. Everything that can go wrong while opening the files or
+    reading their indexes is reported as :class:`BagNotSupported`, so that the bag
+    is read through its storage plugin instead.
+    """
+
+    MAX_FILES: int = 1 << (63 - LOCATION_BITS)
+    """
+    Most files a bag may be made of to be indexed at all.
+
+    A backend can lower this; it cannot raise it past what a message location
+    can address, since the index of a file is packed into its location.
+    """
+
+    files: list[IndexFileType]
+    """The files of the bag this index reads the messages of, in bag order."""
+
+    _topics: dict[str, MessageIndexArrayData]
+    """The arrays of every topic that holds at least one message, by topic name."""
+
+    class LoadPhase(Enum):
+        """Phases of index loading progress."""
+
+        START = auto()
+        OPEN = auto()
+        INDEX_PARSE = auto()
+        INDEX_BUILD = auto()
+        INDEX_FINISHED = auto()
+
+    def __init__(self,
+                 bag_path: Path | str,
+                 bag_metadata: BagMetadata,
+                 bag_reader: BagReader,
+                 progress_cb: Callable[[int], None] | None = None):
+        """
+        Build the index of all files of the bag.
+
+        :param bag_path: path to the bag folder (file path or URI)
+        :param bag_metadata: metadata of the bag file
+        :param bag_reader: reader for the bag file (already opened)
+        :param progress_cb: callback to report progress of the index loading
+        :raises BagNotSupported: if the bag cannot be indexed by this backend
+        :raises BagIndexError: when any errors occurred while reading the index
+        """
+        # what close() and the queries of this class need must exist before the
+        # first thing that can raise
+        self._logger = logging.get_logger(f'rqt_bag.{type(self).__name__}')
+        self.files = []
+        self._topics = {}
+
+        t_start = time.perf_counter()
+
+        super().__init__(bag_path, bag_metadata, bag_reader, progress_cb)
+
+        paths = [self._bag_path.joinpath(path) for path in
+                 type(self)._get_relevant_paths(bag_metadata)]
+        if len(paths) > self.MAX_FILES:
+            raise BagNotSupported(f'the bag is made of {len(paths)} files, '
+                                  f'at most {self.MAX_FILES} can be indexed')
+
+        t_open = time.perf_counter()
+        self._log_phase(ArrayBackedIndex.LoadPhase.START, t_open - t_start)
+
+        try:
+            for path in paths:
+                file = self._open_file(path)
+                self.files.append(file)
+                self._file_opened(file)
+        except BagNotSupported:
+            self.close()
+            raise
+        except Exception as e:
+            self.close()
+            raise BagNotSupported(f'failed to open the files of the bag: {e}') from e
+        t_indexes = time.perf_counter()
+        self._log_phase(ArrayBackedIndex.LoadPhase.OPEN, t_indexes - t_open)
+
+        try:
+            indexes_per_file = self._parse_message_indexes()
+        except BagNotSupported:
+            self.close()
+            raise
+        except Exception as e:
+            self.close()
+            raise BagNotSupported(f'failed to parse the message indexes: {e}') from e
+        t_arrays = time.perf_counter()
+        self._log_phase(ArrayBackedIndex.LoadPhase.INDEX_PARSE, t_arrays - t_indexes)
+
+        for topic in sorted({topic for indexes in indexes_per_file for topic in indexes}):
+            self._topics[topic] = sorted_topic_index(
+                [indexes[topic] for indexes in indexes_per_file if topic in indexes])
+        t_end = time.perf_counter()
+
+        self._log_phase(ArrayBackedIndex.LoadPhase.INDEX_BUILD, t_end - t_arrays)
+
+        self._log_phase(ArrayBackedIndex.LoadPhase.INDEX_FINISHED, t_end - t_start)
+
+    @abc.abstractmethod
+    def _open_file(self, path: Path) -> IndexFileType:
+        """
+        Open one file of the bag.
+
+        :raises BagNotSupported: if this file makes the bag unindexable
+        :raises BagIndexError: if the file cannot be read
+        """
+
+    @staticmethod
+    @abc.abstractmethod
+    def _get_relevant_paths(bag_metadata: BagMetadata) -> list[str]:
+        """Return the paths of the files that are relevant to this index backend."""
+
+    def _file_opened(self, file: IndexFileType) -> None:
+        """
+        Check a file that was just opened.
+
+        If it shows the bag is not indexable, raise an exception.
+
+        :raises BagNotSupported: if this file makes the bag unindexable
+        """
+
+    def _log_phase(self, phase: 'ArrayBackedIndex.LoadPhase', seconds: float) -> None:
+        """Report what one phase of the index parsing did."""
+        if phase == ArrayBackedIndex.LoadPhase.START:
+            self._logger.debug('Reading message index')
+        elif phase == ArrayBackedIndex.LoadPhase.OPEN:
+            self._logger.debug(
+                f'Opened {len(self.files)} files in {seconds:.3f} s')
+        elif phase == ArrayBackedIndex.LoadPhase.INDEX_PARSE:
+            self._logger.debug(f'Index files parsed in {seconds:.3f} s')
+        elif phase == ArrayBackedIndex.LoadPhase.INDEX_BUILD:
+            self._logger.debug(f'Index arrays built in {seconds:.3f} s')
+        elif phase == ArrayBackedIndex.LoadPhase.INDEX_FINISHED:
+            stats = self.stats()
+            self._logger.debug(
+                f'Indexed {stats.num_messages} messages of {stats.num_topics} topics of '
+                f'{self._bag_path} in {seconds:.3f} s')
+
+    def _file_progress_cb(self, base: float, share: float) -> Callable[[int], None] | None:
+        """Return the callback that reports the progress of one file as its share."""
+        if self._progress_cb is None:
+            return None
+
+        def report(progress: int) -> None:
+            self._progress(base + progress / 100.0 * share)
+
+        return report
+
+    def _parse_message_indexes(self) -> list[dict[str, MessageIndexArrayData]]:
+        """
+        Read the message index of every file of the bag and merge the counts.
+
+        :raises BagNotSupported: if the files hold fewer messages than the
+            metadata of the bag announces
+        """
+        weights = [max(file.progress_weight, 0.0) for file in self.files]
+        total_weight = sum(weights) or len(self.files)
+
+        indexes_per_file: list[dict[str, MessageIndexArrayData]] = []
+        num_indexed_messages: int = 0
+        reported_progress: float = 0.0
+        self._progress(0)
+        for file_index, file in enumerate(self.files):
+            # report the progress of this file as its share of the whole build
+            progress_share = weights[file_index] / total_weight * 100.0
+            indexes = file.parse_message_indexes(
+                file_index, self._file_progress_cb(reported_progress, progress_share))
+            indexes_per_file.append(indexes)
+            num_indexed_messages += sum(len(topic_index[0]) for topic_index in indexes.values())
+            reported_progress += progress_share
+            self._progress(reported_progress)
+        self._progress(100)
+
+        # check that the index has at least as many items as the metadata say
+        if num_indexed_messages < self._bag_metadata.message_count:
+            raise BagNotSupported(f'index has {num_indexed_messages} messages, '
+                                  f'which is fewer than '
+                                  f'{self._bag_metadata.message_count} from metadata')
+        return indexes_per_file
+
+    @override
+    def close(self) -> None:
+        for file in self.files:
+            file.close()
+
+    @override
+    def topics(self) -> list[str]:
+        """Return the topics that hold at least one message in the indexed files."""
+        return list(self._topics)
+
+    @override
+    def _timestamps(self, topic: str) -> Sequence[int]:
+        topic_index = self._topics.get(topic)
+        return () if topic_index is None else topic_index[0]
+
+    @override
+    def _message_at(self, topic: str, position: int) -> bytes:
+        _, locations, offsets = self._topics[topic]
+        file_index, location = unpack_message_location(locations[position])
+        return self.files[file_index].read_message(location, offsets[position])

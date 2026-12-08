@@ -47,20 +47,18 @@ bulk operations, so the cost of building the index scales with the number of
 topics of the file, and not with the number of messages it holds.
 """
 
-from array import array
 from pathlib import Path
 import sqlite3
 import struct
 import sys
 import threading
-import time
-from typing import Callable, override, Sequence
+from typing import Callable, override
 
-from rclpy import logging
 from rosbag2_py import BagMetadata
+
 from rqt_bag.bag_index import (
-    array_from_bytes, BagIndex, BagIndexError, BagIndexPlugin, BagNotSupported, BagReader,
-    MessageIndexArrayData, sorted_topic_index)
+    array_from_bytes, ArrayBackedIndex, ArrayBackedIndexFile, BagIndex, BagIndexError,
+    BagIndexPlugin, LOCATION_BITS, MessageIndexArrayData)
 
 _SELECT_TOPICS = 'SELECT id, name FROM topics'
 # The timestamp and row id of every message of a topic, which printf() writes as
@@ -81,7 +79,7 @@ class SqliteIndexError(BagIndexError):
     """Raised when a file is not a rosbag2 SQLite3 bag this module can index."""
 
 
-class _SqliteFile:
+class _SqliteFile(ArrayBackedIndexFile):
     """
     One SQLite file of a bag: its topics, message timestamps and payload reads.
 
@@ -111,6 +109,7 @@ class _SqliteFile:
             except sqlite3.Error as e:
                 raise SqliteIndexError(f'{self.path}: cannot open database: {e}') from e
 
+    @override
     def close(self) -> None:
         with self._lock:
             if not self._closed:
@@ -129,12 +128,18 @@ class _SqliteFile:
             except sqlite3.Error as e:
                 raise SqliteIndexError(f'{self.path}: {e}') from e
 
-    def parse_message_indexes(self, file_index: int = 0) -> dict[str, MessageIndexArrayData]:
+    @override
+    def parse_message_indexes(
+        self,
+        file_index: int,
+        progress_cb: Callable[[int], None] | None = None,
+    ) -> dict[str, MessageIndexArrayData]:
         """
         Read the timestamp and the row id of every message of this file, per topic.
 
-        :param file_index: index of this file in the bag, to build the location
-            of every message out of
+        :param file_index: index of this file in the bag, packed into the high
+            bits of the returned locations
+        :param progress_cb: unused, SQLite answers the query in one go
         :return: the timestamps, locations (the file of the message) and row ids
             of all messages of the file, per topic, in the order the messages
             appear in the file
@@ -157,21 +162,30 @@ class _SqliteFile:
             pairs = array_from_bytes(bytes.fromhex(packed))
             if _SWAP_BYTES:
                 pairs.byteswap()
-            # one location per message, all of them in this file
+            # one location per message, all of them in this file, and no place
+            # within the file but the row id, which is the offset
             indexes[topic] = (
-                pairs[0::2], array_from_bytes(_PACK_I64(file_index) * count), pairs[1::2])
+                pairs[0::2], array_from_bytes(_PACK_I64(file_index << LOCATION_BITS) * count),
+                pairs[1::2])
         return indexes
 
-    def read_message(self, rowid: int):
-        """Return the serialized payload of the message with the given row id."""
-        rows = self._query(_SELECT_MESSAGE, (rowid,))
+    @override
+    def read_message(self, location: int, offset: int) -> bytes:
+        """
+        Return the serialized payload of a message of this file.
+
+        :param location: unused, a row id addresses a message of a database on
+            its own, so the place within the file carries no information
+        :param offset: the row id of the message
+        """
+        rows = self._query(_SELECT_MESSAGE, (offset,))
         if not rows or not rows[0] or rows[0][0] is None:
-            raise SqliteIndexError(f'{self.path}: message {rowid} not found')
+            raise SqliteIndexError(f'{self.path}: message {offset} not found')
         data = bytes(rows[0][0])
         return data
 
 
-class SQLiteIndex(BagIndex):
+class SQLiteIndex(ArrayBackedIndex[_SqliteFile]):
     """
     Combined message index of all SQLite files of one bag, keyed by topic.
 
@@ -181,81 +195,12 @@ class SQLiteIndex(BagIndex):
     indices into those arrays.
     """
 
-    def __init__(self,
-                 bag_path: Path | str,
-                 bag_metadata: BagMetadata,
-                 bag_reader: BagReader,
-                 progress_cb: Callable[[int], None] | None = None):
-        super().__init__(bag_path, bag_metadata, bag_reader, progress_cb)
-
-        self.__logger = logging.get_logger('rqt_bag.SQLiteIndex')
-
-        # parent init raises BagNotSupported if not an SQLite bag, so we know paths is not empty
-        paths = [self._bag_path.joinpath(path) for path in self._get_relevant_paths(bag_metadata)]
-        t_open = time.perf_counter()
-        files: list[_SqliteFile] = []
-        try:
-            for path in paths:
-                files.append(_SqliteFile(path))
-        except BagNotSupported:
-            for f in files:
-                f.close()
-            raise
-        except Exception as e:
-            for f in files:
-                f.close()
-            raise BagNotSupported(f'failed to open the database files: {e}') from e
-        t_query = time.perf_counter()
-
-        self.__logger.debug(f'Opened {len(files)} SQLite files.')
-
-        topic_indexes = []
-        num_indexed_messages: int = 0
-        self._progress(0)
-        try:
-            for index, file in enumerate(files):
-                indexes = file.parse_message_indexes(index)
-                num_indexed_messages += sum(len(idx[0]) for idx in indexes.values())
-                topic_indexes.append(indexes)
-                self._progress(100.0 * index / len(files))
-            self._progress(100)
-
-            # check that the index has at least as many items as the metadata say
-            if num_indexed_messages < self._bag_metadata.message_count:
-                raise BagNotSupported(f'index has {num_indexed_messages} messages, '
-                                      f'which is fewer than '
-                                      f'{self._bag_metadata.message_count} from metadata')
-        except BagNotSupported:
-            for f in files:
-                f.close()
-            self._progress(100)
-            raise
-        except Exception as e:
-            for f in files:
-                f.close()
-            self._progress(100)
-            raise BagNotSupported(f'failed to parse the message indexes: {e}') from e
-        t_arrays = time.perf_counter()
-
-        self.files: list[_SqliteFile] = files
-        self._stamps: dict[str, array[int]] = {}
-        self._which: dict[str, array[int]] = {}
-        self._rowids: dict[str, array[int]] = {}
-        for topic in sorted({topic for index in topic_indexes for topic in index}):
-            stamps, which, rowids = sorted_topic_index(
-                [index[topic] for index in topic_indexes if topic in index])
-            self._stamps[topic] = stamps
-            self._which[topic] = which
-            self._rowids[topic] = rowids
-        t_end = time.perf_counter()
-
-        self.__logger.debug(
-            f'Indexed {sum(len(stamps) for stamps in self._stamps.values())} messages of '
-            f'{len(self._stamps)} topics of {self._bag_path} in {t_end - t_query:.3f} s '
-            f'(open {t_query - t_open:.3f} s, queries {t_arrays - t_query:.3f} s, '
-            f'arrays {t_end - t_arrays:.3f} s)')
+    @override
+    def _open_file(self, path: Path) -> _SqliteFile:
+        return _SqliteFile(path)
 
     @staticmethod
+    @override
     def _get_relevant_paths(bag_metadata: BagMetadata) -> list[str]:
         """Return a list of paths to SQLite files in the bag."""
         return [path for path in bag_metadata.relative_file_paths if path.endswith('.db3')]
@@ -266,25 +211,6 @@ class SQLiteIndex(BagIndex):
         if bag_metadata.storage_identifier.lower() != 'sqlite3':
             return False
         return len(SQLiteIndex._get_relevant_paths(bag_metadata)) > 0
-
-    @override
-    def close(self) -> None:
-        for f in self.files:
-            f.close()
-
-    @override
-    def topics(self) -> list[str]:
-        """Return the topics that hold at least one message in the indexed files."""
-        return list(self._stamps.keys())
-
-    @override
-    def _timestamps(self, topic) -> Sequence[int]:
-        return self._stamps.get(topic, ())
-
-    @override
-    def _message_at(self, topic: str, position: int) -> bytes:
-        file_index = self._which[topic][position]
-        return self.files[file_index].read_message(self._rowids[topic][position])
 
 
 class SQLiteIndexPlugin(BagIndexPlugin):
