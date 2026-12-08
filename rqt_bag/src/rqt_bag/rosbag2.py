@@ -28,6 +28,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 """A rosbag abstraction with functionality required by rqt_bag."""
+
 from collections import namedtuple
 import os
 from pathlib import Path
@@ -63,13 +64,32 @@ class MessageTypeUnavailableError(Exception):
 
 _index_plugin_classes: Sequence[type[BagIndex]] | None = None
 
+# Set to nonempty value to read every bag through its storage plugin, as if no
+# message index existed. Bags are read correctly either way, so this is only
+# there to work around a backend that misbehaves on a particular bag.
+DISABLE_INDEX_ENVIRONMENT_VARIABLE = 'RQT_BAG_DISABLE_MESSAGE_INDEX'
+
 
 def get_index_plugin_classes(
-        cache_settings,
-        reload: bool = False,
-        extra_classes: Sequence[type[BagIndex]] | None = None) \
-        -> Sequence[type[BagIndex]]:
+        cache_settings=None,
+        reload: bool = False) -> Sequence[type[BagIndex]]:
+    """
+    Discover the bag index backends that are installed.
+
+    The result is cached in the module, because discovering the plugins means
+    loading every one of them.
+
+    :param cache_settings: the plugin discovery cache of the rqt plugin context,
+        or None to always discover from scratch
+    :param reload: run the discovery again, even if it ran before
+    :returns: the index backends bags can be indexed with, in discovery order, or
+        an empty list when DISABLE_INDEX_ENVIRONMENT_VARIABLE is set
+    """
     global _index_plugin_classes
+
+    if os.environ.get(DISABLE_INDEX_ENVIRONMENT_VARIABLE) not in (None, '', '0', 'False', 'false'):
+        logging.get_logger('rqt_bag.Rosbag2').debug('index usage disabled by env var')
+        return []
 
     if _index_plugin_classes is None or reload:
         provider = RospkgPluginProvider('rqt_bag', 'rqt_bag::BagIndexPlugin')
@@ -85,33 +105,21 @@ def get_index_plugin_classes(
                     f'Error loading bag index plugin {descriptor.plugin_id()}: {e}')
         _index_plugin_classes = index_plugin_classes
 
-    if extra_classes is not None:
-        extra = [cls for cls in extra_classes if cls not in _index_plugin_classes]
-        _index_plugin_classes = list(_index_plugin_classes) + extra
-
     return list(_index_plugin_classes)
-
-
-def remove_index_plugin_class(cls: type[BagIndex]):
-    global _index_plugin_classes
-    if _index_plugin_classes is None:
-        get_index_plugin_classes(None)
-    if _index_plugin_classes is None:
-        return
-    _index_plugin_classes = [c for c in _index_plugin_classes if c != cls]
 
 
 class Rosbag2:
 
     def __init__(self, bag_path: str, recording=False, topics={},
                  serialization_format='cdr', storage_id=get_default_storage_id(),
-                 index_cache_settings=None):
+                 plugin_cache_settings=None, index_plugin_classes=None):
         self.bag_path: str = bag_path
         self.reader: BagReader | None = None
         self._logger = logging.get_logger('rqt_bag.Rosbag2')
         self._index: BagIndex | None = None
         self._index_built: bool = False
         self._index_lock = threading.Lock()
+        self._index_plugin_classes: Sequence[type[BagIndex]] = []
 
         if recording:
             self.metadata = rosbag2_py.BagMetadata()
@@ -143,7 +151,12 @@ class Rosbag2:
             self.read_order = rosbag2_py.ReadOrder(
                 sort_by=rosbag2_py.ReadOrderSortBy.ReceivedTimestamp,
                 reverse=False)
-            self._index_plugin_classes = get_index_plugin_classes(index_cache_settings)
+            self._index_plugin_classes = list(
+                get_index_plugin_classes(plugin_cache_settings)
+                if index_plugin_classes is None else index_plugin_classes)
+
+            # Build the index. Errors are logged and leave the bag without an index.
+            self._get_index()
 
     def __del__(self):
         with self._index_lock:
@@ -156,8 +169,8 @@ class Rosbag2:
         """
         Get the message index of this bag, or None if no index plugin supports this storage.
 
-        The index is built once, on first use, and kept open for the lifetime of
-        this bag. Every failure to build it is logged and reported as None, so
+        The index is built when the bag is opened, and kept open for the lifetime
+        of this bag. Every failure to build it is logged and reported as None, so
         that callers can fall back to the storage plugin reader.
         """
         if self._index_built:
@@ -169,28 +182,40 @@ class Rosbag2:
             self._index_built = True
 
             bag_path = Path(self.bag_path)
+            declined: list[str] = []
             for index_class in self._index_plugin_classes:
                 if not index_class.is_bag_supported(bag_path, self.metadata):
+                    declined.append(f'{index_class.__name__}: unsupported storage')
                     continue
                 try:
                     self._logger.info(
                         f'Trying to load {index_class.__name__} index of {self.bag_path}')
                     start = time.perf_counter()
-                    self._index: BagIndex = index_class(bag_path, self.metadata, self.reader)
+                    self._index = index_class(bag_path, self.metadata, self.reader)
                     duration = time.perf_counter() - start
                     stats = self._index.stats()
                     self._logger.info(
                         f'Loaded message index of {stats.num_topics} topics and '
                         f'{stats.num_messages} messages in {duration:.3f} s')
                     return self._index
-                except BagNotSupported:
+                except BagNotSupported as e:
                     self._logger.debug(
-                        f'{index_class.__name__} does not support {self.bag_path}')
+                        f'{index_class.__name__} does not index {self.bag_path}: {e}')
+                    declined.append(f'{index_class.__name__}: {e}')
                     self._index = None
                 except Exception as e:
                     self._logger.warning(
                         f'Not using the {index_class.__name__} index of {self.bag_path}: {e}')
+                    declined.append(f'{index_class.__name__}: {e}')
                     self._index = None
+
+            if self._index is None and self._index_plugin_classes:
+                # Every backend either declined this bag or choked on it.  Reading the
+                # bag still works, only slower, but the reason is worth a warning: it
+                # can be something the user can fix, like a missing ZSTD codec.
+                self._logger.warning(
+                    f'No message index for {self.bag_path}, its messages will be read '
+                    f'without an index: {"; ".join(declined)}')
             return self._index
 
     def size(self):
@@ -256,8 +281,11 @@ class Rosbag2:
             else:
                 hit = index.any_timestamp_at_or_before(timestamp.nanoseconds)
                 if hit is not None:
-                    entry_timestamp, topic = hit
-                    data = index.entry_at(topic, entry_timestamp)
+                    _, topic = hit
+                    entry = index.entry_at_or_before(topic, timestamp.nanoseconds)
+                    if entry is None:
+                        return None
+                    data, entry_timestamp = entry
                     return Entry(topic, data, entry_timestamp)
                 else:
                     return None
@@ -296,8 +324,11 @@ class Rosbag2:
             else:
                 hit = index.any_timestamp_after(timestamp.nanoseconds)
                 if hit is not None:
-                    entry_timestamp, topic = hit
-                    data = index.entry_at(topic, entry_timestamp)
+                    _, topic = hit
+                    entry = index.entry_after(topic, timestamp.nanoseconds)
+                    if entry is None:
+                        return None
+                    data, entry_timestamp = entry
                     return Entry(topic, data, entry_timestamp)
                 else:
                     return None
@@ -394,7 +425,7 @@ class Rosbag2:
 
     def entries_timestamps_in_range(self, t_start: Time, t_end: Time,
                                     topic: str | Iterable[str] | None = None) \
-            -> dict[str, Iterable[int]] | None:
+            -> dict[str, Sequence[int]] | None:
         """
         Get the message timestamps in a given time range, sorted by receive stamp.
 

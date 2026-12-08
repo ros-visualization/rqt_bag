@@ -41,8 +41,8 @@ location of every message, and this module parses that index directly:
 
 * the footer and summary section are parsed for the chunk table and the
   topic (channel) list,
-* the message index records attached to every chunk are parsed into
-  per-topic timestamp lists,
+* the message index records attached to every chunk are parsed into arrays
+  of timestamps and message locations per topic, sorted by timestamp,
 * individual messages are read on demand by seeking into the chunk that
   contains them and decompressing only that chunk.
 
@@ -52,21 +52,28 @@ fall back to the regular storage plugin reader.
 """
 
 from array import array
-import ctypes
-import ctypes.util
 from dataclasses import dataclass
 from enum import IntEnum, unique
 import os
 from pathlib import Path
 import struct
+import sys
 import threading
-from typing import Callable, override, Sequence
+import time
+from typing import Callable, Iterator, override, Sequence, SupportsInt
 
 from rclpy import logging
 from rosbag2_py import BagMetadata
-from rqt_bag.bag_index import BagIndex, BagIndexError, BagIndexPlugin, BagNotSupported, BagReader
+from rqt_bag.bag_index import (
+    array_from_bytes, BagIndex, BagIndexError, BagIndexPlugin, BagNotSupported, BagReader,
+    MessageIndexArrayData, sorted_topic_index)
+from rqt_bag.zstd import (
+    decompress, has_zstd, is_zstd_compressed, unavailable_reason, ZstdError)
 
 MCAP_MAGIC = b'\x89MCAP0\r\n'
+
+# MCAP stores values in little-endian byte order.
+_SWAP_BYTES = sys.byteorder != 'little'
 
 
 # https://github.com/foxglove/mcap/blob/main/python/mcap/mcap/opcode.py
@@ -89,18 +96,32 @@ class Opcode(IntEnum):
     SUMMARY_OFFSET = 0x0E
 
 
-ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
-ZSTD_CONTENTSIZE_ERROR = 0xFFFFFFFFFFFFFFFE
-ZSTD_CONTENTSIZE_UNKNOWN = 0xFFFFFFFFFFFFFFFF
-
 # Number of decompressed chunks kept in memory. Playback reads messages
 # sequentially from one chunk at a time, so a small cache is enough.
 CHUNK_CACHE_SIZE = 4
+
+# Size of the blocks record ranges are read in. Ranges of records hold one small
+# record per chunk of the bag, so reading them record by record would mean one
+# system call per chunk.
+RECORD_BLOCK_SIZE = 4 * 1024 * 1024
+
+# Number of chunks whose message indexes are parsed before the collected entries
+# are converted into arrays. This only bounds the memory the intermediate
+# entries need, the parsed result does not depend on it.
+INDEX_FLUSH_CHUNKS = 4096
+
+# The location of a message is packed into a single 64 bit integer: the index of
+# the file in the bag in its high half, the index of the chunk in the file in its
+# low half (see McapIndex._message_at). No real bag comes near these limits, but
+# packing a bigger index than that would silently read messages of another chunk.
+MAX_CHUNKS_PER_FILE = 0xFFFFFFFF
+MAX_FILES_PER_BAG = 0xFFFFFFFF
 
 UnpackFromIntType = Callable[[bytes, int], tuple[int, ...]] | Callable[[bytes], tuple[int, ...]]
 _UNPACK_U16: UnpackFromIntType = struct.Struct('<H').unpack_from
 _UNPACK_U32: UnpackFromIntType = struct.Struct('<I').unpack_from
 _UNPACK_U64: UnpackFromIntType = struct.Struct('<Q').unpack_from
+_PACK_I64: Callable[[int], bytes] = struct.Struct('<q').pack
 
 
 def _UNPACK_STRING(data: bytes, offset: int = 0, max_len: int | None = None) -> tuple[str, int]:
@@ -115,55 +136,6 @@ class McapIndexError(BagIndexError):
     """Raised when a file does not contain the MCAP structures this module expects."""
 
 
-def _load_libzstd() -> ctypes.CDLL | None:
-    for name in ('libzstd.so.1', 'libzstd.so', 'zstd.dll', 'libzstd.dylib'):
-        try:
-            return ctypes.CDLL(name)
-        except OSError:
-            continue
-    path = ctypes.util.find_library('zstd')
-    return ctypes.CDLL(path) if path else None
-
-
-_LIBZSTD = None
-_LIBZSTD_ERROR = None
-
-
-def _zstd_decompress(data: bytes) -> bytes:
-    """Decompress a zstd frame that declares its content size."""
-    global _LIBZSTD, _LIBZSTD_ERROR
-    if _LIBZSTD is None:
-        if _LIBZSTD_ERROR is not None:
-            raise McapIndexError(f'libzstd unavailable: {_LIBZSTD_ERROR}')
-        try:
-            _LIBZSTD = _load_libzstd()
-        except OSError as e:
-            _LIBZSTD_ERROR = str(e)
-            raise McapIndexError(f'libzstd unavailable: {e}') from e
-        if _LIBZSTD is None:
-            _LIBZSTD_ERROR = 'not found'
-            raise McapIndexError('libzstd unavailable: not found')
-        _LIBZSTD.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
-        _LIBZSTD.ZSTD_getFrameContentSize.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-        _LIBZSTD.ZSTD_decompress.restype = ctypes.c_size_t
-        _LIBZSTD.ZSTD_decompress.argtypes = \
-            [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
-        _LIBZSTD.ZSTD_isError.restype = ctypes.c_uint
-        _LIBZSTD.ZSTD_isError.argtypes = [ctypes.c_size_t]
-
-    lib = _LIBZSTD
-    content_size = lib.ZSTD_getFrameContentSize(data, len(data))
-    if content_size in (ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN):
-        raise McapIndexError('zstd frame without content size')
-    if content_size == 0:
-        return b''
-    dst = ctypes.create_string_buffer(int(content_size))
-    written = lib.ZSTD_decompress(dst, len(dst), data, len(data))
-    if lib.ZSTD_isError(written):
-        raise McapIndexError('zstd decompression failed')
-    return dst.raw[:written]
-
-
 @dataclass
 class _Chunk:
     """A chunk record from the summary section plus its message index location."""
@@ -172,15 +144,6 @@ class _Chunk:
     length: int
     message_index_start: int | None
     message_index_length: int
-
-
-@dataclass
-class _IndexEntry:
-    """A message index record from the summary section."""
-
-    timestamp: int
-    chunk_index: int
-    offset: int
 
 
 class _McapFile:
@@ -192,19 +155,36 @@ class _McapFile:
         self.file_size: int = os.fstat(self.fd).st_size
         self._chunk_cache: dict[int, bytes] = {}
         self._chunk_cache_order: list[int] = []
-        self._lock = threading.Lock()
+        self._chunk_cache_lock = threading.Lock()
+        self._bytes_read: int = 0
+        self._num_read_ops: int = 0
 
-        self.chunks, self.channels = self._parse_summary()
-        # topic name -> list of (timestamp, chunk_index, offset in chunk records)
-        self.topic_entries: dict[str, list[_IndexEntry]] = {}
+        try:
+            self.chunks, self.channels = self._parse_summary()
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def bytes_read(self):
+        return self._bytes_read
+
+    @property
+    def num_read_ops(self):
+        return self._num_read_ops
 
     def close(self) -> None:
         if self.fd >= 0:
             os.close(self.fd)
             self.fd = -1
+        with self._chunk_cache_lock:
+            self._chunk_cache.clear()
+            del self._chunk_cache_order[:]
 
     def _read_at(self, offset: int, size: int) -> bytes:
         data = os.pread(self.fd, size, offset)
+        self._bytes_read += len(data)
+        self._num_read_ops += 1
         if len(data) != size:
             raise McapIndexError(
                 f'{self.path}: unexpected end of file at offset {offset}')
@@ -251,11 +231,35 @@ class _McapFile:
 
         return opcode, length, offset, out_data
 
+    def _iter_records(self, start: int, end: int) -> Iterator[tuple[Opcode, bytes]]:
+        """
+        Yield the opcode and content of every record in [start, end).
+
+        The range is read in large blocks rather than record by record, because
+        it holds one small record per chunk of the bag.
+        """
+        pos = start
+        while pos < end:
+            block = self._read_at(pos, min(RECORD_BLOCK_SIZE, end - pos))
+            offset = 0
+            while offset + 9 <= len(block):
+                length = _UNPACK_U64(block, offset + 1)[0]
+                if length > len(block) - offset - 9:
+                    break
+                yield Opcode(block[offset]), block[offset + 9:offset + 9 + length]
+                offset += 9 + length
+            if offset == 0:
+                # The first record of the range is larger than a whole block
+                opcode, _, pos, data = self._read_record(pos, max_data_offset=end)
+                yield opcode, data
+            else:
+                pos += offset
+
     def _parse_summary(self) -> tuple[list[_Chunk], dict[int, str]]:
         if self.file_size < len(MCAP_MAGIC) + 29 + len(MCAP_MAGIC):
             raise McapIndexError(f'{self.path}: file too small')
-        if os.pread(self.fd, len(MCAP_MAGIC), 0) != MCAP_MAGIC or \
-                os.pread(self.fd, len(MCAP_MAGIC), self.file_size - len(MCAP_MAGIC)) != MCAP_MAGIC:
+        if self._read_at(0, len(MCAP_MAGIC)) != MCAP_MAGIC or \
+                self._read_at(self.file_size - len(MCAP_MAGIC), len(MCAP_MAGIC)) != MCAP_MAGIC:
             raise McapIndexError(f'{self.path}: not an MCAP file')
 
         opcode, length, _, footer = self._read_record(
@@ -271,50 +275,143 @@ class _McapFile:
             else self.file_size - len(MCAP_MAGIC) - 29
         chunk_indexes: list[_Chunk] = []
         channels: dict[int, str] = {}
-        pos = summary_start
-        while pos < summary_end:
-            opcode, _, pos, data = self._read_record(pos, max_data_offset=summary_end)
+        # whether any chunk needs a codec this module does not have on its own
+        needs_zstd = False
+        for opcode, data in self._iter_records(summary_start, summary_end):
             if opcode == Opcode.CHUNK_INDEX:
                 message_start, message_end, chunk_start, chunk_length = \
                     struct.unpack_from('<QQQQ', data, 0)
                 offset = 32
                 map_length = _UNPACK_U32(data, offset)[0]
-                offset += 4
-                message_index_offsets: dict[int, int] = dict(
-                    struct.iter_unpack('<HQ', data[offset:offset + map_length]))
-                offset += map_length
+                if map_length % 10 != 0:
+                    raise McapIndexError(f'{self.path}: invalid chunk index offsets')
+                # The message index records of a chunk follow one another, so the
+                # region that holds them starts at the lowest of their offsets.
+                offsets = struct.unpack('<' + 'HQ' * (map_length // 10),
+                                        data[offset + 4:offset + 4 + map_length])[1::2]
+                offset += 4 + map_length
                 message_index_length = _UNPACK_U64(data, offset)[0]
+                offset += 8
+                compression, _ = _UNPACK_STRING(data, offset, max_len=len(data) - offset)
+                if compression.lower() == 'zstd':
+                    needs_zstd = True
+                elif compression.lower() not in ('', 'none'):
+                    raise McapIndexError(
+                        f'{self.path}: unsupported chunk compression {compression!r}')
                 if message_end < message_start or chunk_length == 0:
                     raise McapIndexError(f'{self.path}: invalid chunk index')
-                min_offset = min(message_index_offsets.values()) if message_index_offsets else None
                 chunk_indexes.append(
-                    _Chunk(chunk_start, chunk_length, min_offset, message_index_length))
+                    _Chunk(chunk_start, chunk_length, min(offsets) if offsets else None,
+                           message_index_length))
             elif opcode == Opcode.CHANNEL:
                 channel_id: int = _UNPACK_U16(data, 0)[0]
                 channels[channel_id], _ = _UNPACK_STRING(data, 4)
+        if needs_zstd and not has_zstd():
+            raise McapIndexError(
+                f'{self.path}: chunks are ZSTD compressed, {unavailable_reason()}')
         return chunk_indexes, channels
 
-    def parse_message_indexes(self) -> None:
-        """Fill topic_entries with a list of _IndexEntry per topic."""
-        topic_entries: dict[str, list[_IndexEntry]] = {}
+    def parse_message_indexes(self, file_index: int,
+                              progress_cb: Callable[[int], None] | None = None) \
+            -> dict[str, MessageIndexArrayData]:
+        """
+        Read the message index records of every chunk of the file.
+
+        The entries are collected per topic as the raw (timestamp, offset) pairs
+        of the message index records and converted to arrays per batch of chunks,
+        so that the cost of parsing scales with the number of message index
+        records of the file, and not with the number of messages it holds.
+
+        :param file_index: index of this file in the bag, packed into the high
+            bits of the returned locations
+        :param progress_cb: callback to report progress to, if provided
+        :return: the timestamps, locations (file and chunk of the message) and
+            chunk-relative offsets of all messages of the file, per topic, in the
+            order the message index records appear in the file
+        :raises McapIndexError: if the file holds no valid message indexes
+        """
+        channels = self.channels
+        unpack_u16 = _UNPACK_U16
+        unpack_u32 = _UNPACK_U32
+        unpack_u64 = _UNPACK_U64
+        pack_i64 = _PACK_I64
+        message_index_opcode = Opcode.MESSAGE_INDEX
+        if len(self.chunks) > MAX_CHUNKS_PER_FILE:
+            raise McapIndexError(f'{self.path}: too many chunks to index')
+        # channel id -> the blocks of (timestamp, offset) pairs read so far, with
+        # the location of their chunk and the number of messages in the block
+        pending: dict[int, list[tuple[bytes, int, int]]] = {channel_id: []
+                                                            for channel_id in channels}
+        indexes: dict[str, MessageIndexArrayData] = {}
+        location_base = file_index << 32
+
+        def collect() -> None:
+            """Append the collected entries of every channel to the topic arrays."""
+            for channel_id, blocks in pending.items():
+                if not blocks:
+                    continue
+                pairs = array_from_bytes(b''.join(block[0] for block in blocks))
+                # one location per message, repeated for every message of a block
+                locations = array_from_bytes(
+                    b''.join(pack_i64(block[1]) * block[2] for block in blocks))
+                if _SWAP_BYTES:
+                    pairs.byteswap()
+                    locations.byteswap()
+                del blocks[:]
+                topic = channels[channel_id]
+                index = indexes.get(topic)
+                if index is None:
+                    indexes[topic] = pairs[0::2], locations, pairs[1::2]
+                else:
+                    index[0].extend(pairs[0::2])
+                    index[1].extend(locations)
+                    index[2].extend(pairs[1::2])
+
+        prev_progress: int | None = None
+
+        def _progress(progress: SupportsInt):
+            if progress_cb is None:
+                return
+            nonlocal prev_progress
+            progress_int = int(max(0, min(progress, 100)))
+            if progress_int != prev_progress:
+                progress_cb(progress_int)
+                prev_progress = progress_int
+
+        _progress(0)
         for chunk_index, chunk in enumerate(self.chunks):
             if chunk.message_index_start is None or chunk.message_index_length == 0:
                 continue
             block = self._read_at(chunk.message_index_start, chunk.message_index_length)
+            block_length = len(block)
+            location = location_base + chunk_index
             pos = 0
-            while pos < len(block):
-                _, length, pos, data = self._read_record(pos, Opcode.MESSAGE_INDEX, data=block)
-                channel_id = _UNPACK_U16(data, 0)[0]
-                map_length, _, map_data = self._read_sized_buffer(2, data=data, size_is_u32=True)
-                if map_length % 16 != 0:
+            while pos < block_length:
+                if block[pos] != message_index_opcode:
+                    raise McapIndexError(f'{self.path}: unexpected opcode in message index')
+                length = unpack_u64(block, pos + 1)[0]
+                # Message index record: channel id, records length, then the
+                # (timestamp, offset) pairs of the messages of that channel.
+                record = pos + 9
+                end = record + length
+                map_length = unpack_u32(block, record + 2)[0]
+                map_start = record + 6
+                if map_length % 16 != 0 or map_start + map_length > end or end > block_length:
                     raise McapIndexError(f'{self.path}: invalid message index record')
-                topic = self.channels.get(channel_id)
-                if topic is None:
+                channel_id = unpack_u16(block, record)[0]
+                blocks = pending.get(channel_id)
+                if blocks is None:
                     raise McapIndexError(f'{self.path}: unknown channel {channel_id}')
-                entries = topic_entries.setdefault(topic, [])
-                for timestamp, offset in struct.iter_unpack('<QQ', map_data):
-                    entries.append(_IndexEntry(timestamp, chunk_index, offset))
-        self.topic_entries = topic_entries
+                if map_length:
+                    blocks.append(
+                        (block[map_start:map_start + map_length], location, map_length // 16))
+                pos = end
+            if (chunk_index + 1) % INDEX_FLUSH_CHUNKS == 0:
+                collect()
+            _progress(100.0 * chunk_index / len(self.chunks))
+        collect()
+        _progress(100)
+        return indexes
 
     def _read_chunk_records(self, chunk_index: int) -> bytes:
         """
@@ -322,7 +419,7 @@ class _McapFile:
 
         :raises McapIndexError: if the chunk record is invalid
         """
-        with self._lock:
+        with self._chunk_cache_lock:
             records = self._chunk_cache.get(chunk_index)
         if records is not None:
             return records
@@ -340,12 +437,15 @@ class _McapFile:
         compression, offset = _UNPACK_STRING(header, offset, 8)
         _, offset, records = self._read_sized_buffer(
             chunk.start + offset, max_data_offset=chunk.start + chunk.length)
-        if compression == 'zstd':
-            records = _zstd_decompress(records)
+        if compression == 'zstd' and is_zstd_compressed(records) and has_zstd():
+            try:
+                records = decompress(records)
+            except ZstdError as e:
+                raise McapIndexError(f'{self.path}: error decompressing chunk: {e}') from e
         elif compression not in ('', 'none'):
             raise McapIndexError(f'{self.path}: unsupported chunk compression {compression!r}')
 
-        with self._lock:
+        with self._chunk_cache_lock:
             self._chunk_cache[chunk_index] = records
             self._chunk_cache_order.append(chunk_index)
             while len(self._chunk_cache_order) > CHUNK_CACHE_SIZE:
@@ -365,11 +465,15 @@ class _McapFile:
         if payload_end > len(records) or payload_end < payload_start:
             raise McapIndexError(f'{self.path}: message length out of chunk bounds')
         payload = records[payload_start:payload_end]
-        if payload[:4] == ZSTD_MAGIC:
-            # Bags recorded with per-message compression store the compressed
-            # payload directly in the chunk records.
-            payload = _zstd_decompress(payload)
         return payload
+
+
+def _human_readable_size(size: float, decimal_places=2):
+    for unit in ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']:
+        if size < 1024.0 or unit == 'PiB':
+            break
+        size /= 1024.0
+    return f'{size:.{decimal_places}f} {unit}'
 
 
 class McapIndex(BagIndex):
@@ -382,44 +486,123 @@ class McapIndex(BagIndex):
     indices into those arrays.
     """
 
-    def __init__(self, bag_path: Path | str, bag_metadata: BagMetadata, bag_reader: BagReader):
-        super().__init__(bag_path, bag_metadata, bag_reader)
+    def __init__(self,
+                 bag_path: Path | str,
+                 bag_metadata: BagMetadata,
+                 bag_reader: BagReader,
+                 progress_cb: Callable[[int], None] | None = None):
+        super().__init__(bag_path, bag_metadata, bag_reader, progress_cb)
 
         self.__logger = logging.get_logger('rqt_bag.McapIndex')
 
+        bytes_read_before = 0
+        num_read_ops_before = 0
+
         # parent init raises BagNotSupported if not an MCAP bag, so we know paths is not empty
         paths = [self._bag_path.joinpath(path) for path in self._get_relevant_paths(bag_metadata)]
-        files = [_McapFile(path) for path in paths]
-
+        if len(paths) > MAX_FILES_PER_BAG:
+            raise BagNotSupported('too many files in the bag to index')
+        t_summary = time.perf_counter()
+        files: list[_McapFile] = []
         try:
+            for path in paths:
+                files.append(_McapFile(path))
+        except BagNotSupported:
             for f in files:
-                f.parse_message_indexes()
+                f.close()
+            raise
         except Exception as e:
             for f in files:
                 f.close()
-            self.__logger.error(f'Failed to parse message indexes: {e}')
-            raise BagNotSupported()
+            raise BagNotSupported(f'failed to read the summary section: {e}') from e
+        t_indexes = time.perf_counter()
+
+        bytes_read = sum(file.bytes_read for file in files) - bytes_read_before
+        num_read_ops = sum(file.num_read_ops for file in files) - num_read_ops_before
+        read_speed = bytes_read / (t_indexes - t_summary)
+
+        if any(len(file.chunks) == 0 for file in files):
+            for f in files:
+                f.close()
+            raise BagNotSupported('MCAP file without chunks, cannot use index')
+
+        num_chunks = sum(len(file.chunks) for file in files)
+
+        self.__logger.debug(f'Opened {len(files)} MCAP files with {num_chunks} chunks.')
+        self.__logger.debug(
+            f'Read {_human_readable_size(bytes_read)} @ '
+            f'{_human_readable_size(read_speed)}/s in '
+            f'{num_read_ops} reads to parse summaries.')
+
+        bytes_read_before = bytes_read
+        num_read_ops_before = num_read_ops
+
+        prev_file_progress: float = 0.0
+        topic_indexes: list[dict[str, MessageIndexArrayData]] = []
+        num_indexed_messages: int = 0
+        self._progress(0)
+        try:
+            for index, file in enumerate(files):
+                file_progress_cb = None
+                # num chunks is definitely > 0 based on the conditions above
+                file_progress_increment = len(file.chunks) / float(num_chunks)
+                if self._progress_cb is not None:
+                    def file_progress_cb(progress: int):  # noqa: F811
+                        current_progress = prev_file_progress + progress * file_progress_increment
+                        self._progress(current_progress)
+                topic_index = file.parse_message_indexes(index, file_progress_cb)
+                topic_indexes.append(topic_index)
+                num_indexed_messages += sum(len(idx[0]) for idx in topic_index.values())
+                if self._progress_cb is not None:
+                    prev_file_progress += file_progress_increment * 100
+            self._progress(100)
+
+            # check that the index has at least as many items as the metadata say
+            if num_indexed_messages < self._bag_metadata.message_count:
+                raise BagNotSupported(f'index has {num_indexed_messages} messages, '
+                                      f'which is fewer than '
+                                      f'{self._bag_metadata.message_count} from metadata')
+
+        except BagNotSupported:
+            for f in files:
+                f.close()
+            self._progress(100)
+            raise
+        except Exception as e:
+            for f in files:
+                f.close()
+            self._progress(100)
+            raise BagNotSupported(f'failed to parse the message indexes: {e}') from e
+
+        t_arrays = time.perf_counter()
+
+        bytes_read = sum(file.bytes_read for file in files) - bytes_read_before
+        num_read_ops = sum(file.num_read_ops for file in files) - num_read_ops_before
+        read_speed = bytes_read / (t_arrays - t_indexes)
+
+        self.__logger.debug(
+            f'Read {_human_readable_size(bytes_read)} @ '
+            f'{_human_readable_size(read_speed)}/s in '
+            f'{num_read_ops} reads to parse message indexes.')
 
         self.files: list[_McapFile] = files
         self._stamps: dict[str, array[int]] = {}
         self._where: dict[str, array[int]] = {}
         self._offsets: dict[str, array[int]] = {}
-        topics: set[str] = set()
-        for f in files:
-            topics.update(f.topic_entries.keys())
-        for topic in topics:
-            entries: list[tuple[int, int, int]] = []
-            for file_index, f in enumerate(files):
-                for entry in f.topic_entries.get(topic, ()):
-                    entries.append(
-                        (entry.timestamp, (file_index << 32) | entry.chunk_index, entry.offset))
-            entries.sort()
-            stamps = array('q', [e[0] for e in entries])
-            where = array('q', [e[1] for e in entries])
-            offsets = array('q', [e[2] for e in entries])
+        for topic in sorted({topic for index in topic_indexes for topic in index}):
+            stamps, where, offsets = sorted_topic_index(
+                [index[topic] for index in topic_indexes if topic in index])
             self._stamps[topic] = stamps
             self._where[topic] = where
             self._offsets[topic] = offsets
+        t_end = time.perf_counter()
+
+        self.__logger.debug(
+            f'Indexed {sum(len(stamps) for stamps in self._stamps.values())} messages of '
+            f'{len(self._stamps)} topics of {self._bag_path} in {t_end - t_summary:.3f} s '
+            f'(summaries {t_indexes - t_summary:.3f} s, '
+            f'message indexes {t_arrays - t_indexes:.3f} s, '
+            f'arrays {t_end - t_arrays:.3f} s)')
 
     @staticmethod
     def _get_relevant_paths(bag_metadata: BagMetadata) -> list[str]:
@@ -448,6 +631,7 @@ class McapIndex(BagIndex):
 
     @override
     def _message_at(self, topic: str, position: int) -> bytes:
+        # undo the packing the message indexes were parsed into, see MAX_CHUNKS_PER_FILE
         where = self._where[topic][position]
         offset = self._offsets[topic][position]
         file_index = where >> 32
@@ -457,7 +641,7 @@ class McapIndex(BagIndex):
 
 class McapIndexPlugin(BagIndexPlugin):
     """Plugin for indexing MCAP files."""
-    
+
     @override
     def get_plugin_class(self) -> type[BagIndex]:
         return McapIndex

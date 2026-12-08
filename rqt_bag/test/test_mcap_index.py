@@ -39,8 +39,10 @@ from rclpy.time import Time
 
 import rosbag2_py
 
-from rqt_bag.mcap_index import McapIndex
+from rqt_bag.bag_index import BagNotSupported, IndexStats
+from rqt_bag.mcap_index import _McapFile, McapIndex
 from rqt_bag.rosbag2 import Rosbag2
+from rqt_bag.sqlite_index import SQLiteIndex
 from std_msgs.msg import String
 
 TOPIC_A = '/alpha'
@@ -123,7 +125,8 @@ def expected_messages():
 
 
 def mcap_index(bag_dir: str):
-    bag = Rosbag2(bag_dir)
+    # the bag is opened without index plugins, the index is built explicitly below
+    bag = Rosbag2(bag_dir, index_plugin_classes=[])
     return McapIndex(Path(bag_dir), bag.metadata, bag.reader), bag
 
 
@@ -156,6 +159,14 @@ def test_index_timestamps_and_payloads(bag_fixture, request):
         assert index.timestamp_after(topic, last_ts) is None
 
 
+@pytest.fixture
+def multi_chunk_bag(tmp_path):
+    # big enough messages that the storage does not keep them all in one chunk
+    messages = [(TOPIC_A, f'{i} ' + 'x' * 5000, BASE_TIME_NS + i * STEP_NS)
+                for i in range(400)]
+    return write_bag(str(tmp_path / 'multi_chunk'), messages)
+
+
 def test_index_boundaries(plain_bag):
     index, _ = mcap_index(plain_bag)
     first_ts = index.timestamps(TOPIC_A)[0]
@@ -171,12 +182,154 @@ def test_index_boundaries(plain_bag):
         [first_ts, first_ts + STEP_NS]
 
 
+@pytest.mark.parametrize('block_size', [1, 8, 13, 64, 1 << 10, 1 << 30])
+def test_summary_is_read_in_blocks(plain_bag, block_size, monkeypatch):
+    """Reading the summary in blocks yields the same records at any block size."""
+    path = next(Path(plain_bag).glob('*.mcap'))
+
+    def parse(block_size):
+        monkeypatch.setattr('rqt_bag.mcap_index.RECORD_BLOCK_SIZE', block_size)
+        parsed = _McapFile(path)
+        try:
+            return ([(c.start, c.length, c.message_index_start, c.message_index_length)
+                     for c in parsed.chunks], parsed.channels)
+        finally:
+            parsed.close()
+
+    assert parse(block_size) == parse(1 << 30)
+
+
+def test_index_without_numpy(plain_bag, monkeypatch):
+    """Without numpy the entries are sorted by the plain Python code path."""
+    monkeypatch.setattr('rqt_bag.bag_index._load_numpy', lambda: None)
+    index, _ = mcap_index(plain_bag)
+    for topic, expected_entries in expected_messages().items():
+        stamps = index.timestamps(topic)
+        assert list(stamps) == [ts for ts, _ in expected_entries]
+        assert list(stamps) == sorted(stamps)
+
+
+@pytest.mark.parametrize('bag_fixture', ['chunk_compressed_bag', 'message_compressed_bag'])
+def test_compressed_bag_needs_a_codec(bag_fixture, request, monkeypatch):
+    """
+    Without a ZSTD codec the bag is left to the storage plugin, not indexed wrong.
+
+    The timestamps could be read from the message indexes alone, but no payload
+    could be read back, and the storage plugin reads ZSTD just fine.
+    """
+    monkeypatch.setattr('rqt_bag.bag_index.has_zstd', lambda: False)
+    monkeypatch.setattr('rqt_bag.mcap_index.has_zstd', lambda: False)
+    with pytest.raises(BagNotSupported):
+        mcap_index(request.getfixturevalue(bag_fixture))
+
+
+# Chunk size small enough that the few messages of the test bags are spread over
+# several chunks: the storage closes a chunk as soon as it grows past this size.
+CHUNK_SIZE = 512
+
+
+@pytest.fixture
+def chunked_bag(tmp_path):
+    return write_bag(str(tmp_path / 'chunked'), MESSAGES,
+                     storage_config={'chunkSize': CHUNK_SIZE})
+
+
+@pytest.fixture
+def no_chunk_index_bag(tmp_path):
+    # the storage writes the message index records as part of the chunk index, so
+    # a bag without chunk indexes holds chunks that nothing points into
+    return write_bag(str(tmp_path / 'no_chunk_index'), MESSAGES,
+                     storage_config={'chunkSize': CHUNK_SIZE, 'noChunkIndex': True})
+
+
+@pytest.fixture
+def no_message_index_bag(tmp_path):
+    return write_bag(str(tmp_path / 'no_message_index'), MESSAGES,
+                     storage_config={'chunkSize': CHUNK_SIZE, 'noMessageIndex': True})
+
+
+def num_chunks(bag_dir: str) -> int:
+    """Return the number of chunks the summary section of the bag refers to."""
+    parsed = _McapFile(next(Path(bag_dir).glob('*.mcap')))
+    try:
+        return len(parsed.chunks)
+    finally:
+        parsed.close()
+
+
+def test_index_several_chunks(chunked_bag):
+    """A bag spread over several chunks is indexed as well as a bag with one chunk."""
+    chunks = num_chunks(chunked_bag)
+    if chunks < 2:
+        pytest.skip(f'the storage wrote the messages as {chunks} chunk')
+    index, _ = mcap_index(chunked_bag)
+    assert index.stats() == IndexStats(len(expected_messages()), len(MESSAGES))
+
+
+@pytest.mark.parametrize('bag_fixture,chunks_listed', [
+    # a bag without chunk index records does not list its chunks at all, a bag
+    # without message index records lists them, but holds nothing to read from
+    ('no_chunk_index_bag', False),
+    ('no_message_index_bag', True),
+])
+def test_chunked_bag_without_message_index_falls_back(bag_fixture, chunks_listed, request):
+    """
+    A chunked bag that does not say where its messages are stays with the plugin.
+
+    Neither of these bags can be indexed: the timestamps of their messages are
+    only to be had by reading the messages, which is what the storage plugin
+    does. An index holding no message would hide the whole bag, so the bag has
+    to be left to the storage plugin instead, and stay usable.
+    """
+    bag_dir = request.getfixturevalue(bag_fixture)
+    if chunks_listed:
+        assert num_chunks(bag_dir) >= 2
+    with pytest.raises(BagNotSupported):
+        mcap_index(bag_dir)
+
+    bag = Rosbag2(bag_dir, index_plugin_classes=[McapIndex])
+    assert bag._get_index() is None
+    start = Time(nanoseconds=BASE_TIME_NS + STEP_NS // 2)
+    end = Time(nanoseconds=BASE_TIME_NS + 10 * STEP_NS + STEP_NS // 2)
+    assert bag.entries_timestamps_in_range(start, end, [TOPIC_A, TOPIC_B]) is None
+
+    expected_data = {timestamp: data for _, data, timestamp in MESSAGES}
+    for topic, expected_entries in expected_messages().items():
+        entry = bag.get_entry(Time(nanoseconds=expected_entries[-1][0]), topic)
+        assert entry is not None
+        assert entry.timestamp == expected_entries[-1][0]
+        assert entry.data == expected_entries[-1][1]
+        message, _ = bag.deserialize_entry(entry)
+        assert message.data == expected_data[expected_entries[-1][0]]
+        # the bag holds the messages in the order it was written, not by timestamp
+        timestamps = [entry.timestamp
+                      for entry in bag.entries_in_range_generator(start, end, [topic])]
+        assert sorted(timestamps) == sorted(
+            ts for ts, _ in expected_entries if start.nanoseconds <= ts <= end.nanoseconds)
+
+
+def test_index_chunk_batches(multi_chunk_bag, monkeypatch):
+    """Collecting the message indexes in batches of chunks gives the same index."""
+    chunks = num_chunks(multi_chunk_bag)
+    if chunks < 2:
+        pytest.skip(f'the storage wrote the messages as {chunks} chunk')
+
+    def build(batch_size):
+        monkeypatch.setattr('rqt_bag.mcap_index.INDEX_FLUSH_CHUNKS', batch_size)
+        index, _ = mcap_index(multi_chunk_bag)
+        return {topic: (list(index.timestamps(topic)), list(index._where[topic]),
+                        list(index._offsets[topic]))
+                for topic in index.topics()}
+
+    assert build(1) == build(2) == build(1 << 30)
+
+
 def test_index_multiple_files(plain_bag, tmp_path):
     """The index merges the topics of several files sorted by timestamp."""
-    bag = Rosbag2(plain_bag)
+    bag = Rosbag2(plain_bag, index_plugin_classes=[])
     second_dir = str(tmp_path / 'second')
     write_bag(second_dir, [(TOPIC_A, 'later', BASE_TIME_NS + 100 * STEP_NS)])
-    bag2 = Rosbag2(second_dir)
+    bag2 = Rosbag2(second_dir, index_plugin_classes=[])
     bag.metadata.relative_file_paths += [
         os.path.join(second_dir, p) for p in bag2.metadata.relative_file_paths]
     index = McapIndex(Path(plain_bag), bag.metadata, bag.reader)
@@ -189,6 +342,19 @@ def test_index_multiple_files(plain_bag, tmp_path):
     assert ts == BASE_TIME_NS + 100 * STEP_NS
 
 
+def test_index_progress(multi_chunk_bag):
+    bag = Rosbag2(multi_chunk_bag, index_plugin_classes=[])
+    progress = []
+    index = McapIndex(Path(multi_chunk_bag), bag.metadata, bag.reader,
+                      progress_cb=progress.append)
+    try:
+        num_chunks = sum(len(file.chunks) for file in index.files)
+    finally:
+        index.close()
+    expected = sorted({0, 100} | {100 * i // num_chunks for i in range(num_chunks)})
+    assert progress == expected
+
+
 @pytest.mark.parametrize(
     'bag_fixture', [
         'plain_bag',
@@ -197,7 +363,8 @@ def test_index_multiple_files(plain_bag, tmp_path):
     ])
 def test_rosbag2_get_entry_matches_plugin(bag_fixture, request):
     bag_dir = request.getfixturevalue(bag_fixture)
-    bag = Rosbag2(bag_dir)
+    bag = Rosbag2(bag_dir, index_plugin_classes=[McapIndex])
+    assert isinstance(bag._get_index(), McapIndex)
     expected = expected_messages()
     expected_data = {}
     for topic, data, timestamp in MESSAGES:
@@ -221,7 +388,8 @@ def test_rosbag2_get_entry_matches_plugin(bag_fixture, request):
     ])
 def test_entries_timestamps_in_range_matches_generator(bag_fixture, request):
     bag_dir = request.getfixturevalue(bag_fixture)
-    bag = Rosbag2(bag_dir)
+    bag = Rosbag2(bag_dir, index_plugin_classes=[McapIndex])
+    assert isinstance(bag._get_index(), McapIndex)
     start = Time(nanoseconds=BASE_TIME_NS)
     end = Time(nanoseconds=BASE_TIME_NS + 10 * STEP_NS)
     fast = bag.entries_timestamps_in_range(start, end, [TOPIC_A, TOPIC_B])
@@ -248,7 +416,6 @@ def test_other_storage_gets_its_own_index(tmp_path, monkeypatch):
     del writer
     gc.collect()
 
-    bag = Rosbag2(bag_dir)
+    bag = Rosbag2(bag_dir, index_plugin_classes=[McapIndex, SQLiteIndex])
     assert bag.metadata.storage_identifier == 'sqlite3'
-    assert bag._get_index() is not None
-    assert not isinstance(bag._get_index(), McapIndex)
+    assert isinstance(bag._get_index(), SQLiteIndex)

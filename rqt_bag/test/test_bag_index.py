@@ -40,6 +40,7 @@ The properties worth testing are the ones the generic interface promises:
   of having an index.
 """
 
+from array import array
 import gc
 import os
 from pathlib import Path
@@ -51,11 +52,14 @@ from rclpy.serialization import serialize_message
 from rclpy.time import Time
 
 import rosbag2_py
-from rosbag2_py import BagMetadata
+from rosbag2_py import BagMetadata, StorageFilter
 
-from rqt_bag.bag_index import BagIndex, BagReader, IndexStats
-from rqt_bag.rosbag2 import Rosbag2
+from rqt_bag.bag_index import BagIndex, BagReader, IndexStats, sorted_topic_index
+from rqt_bag.rosbag2 import (
+    DISABLE_INDEX_ENVIRONMENT_VARIABLE, get_index_plugin_classes, Rosbag2)
 from std_msgs.msg import String
+
+INDEX_PLUGINS_XML = Path(__file__).parents[1] / 'index_plugins.xml'
 
 TOPIC_A = '/alpha'
 TOPIC_B = '/beta'
@@ -104,8 +108,23 @@ class DictIndex(BagIndex):
     def _timestamps(self, topic):
         return list(self.messages.get(topic, ()))
 
+    def _message_at(self, topic: str, position: int) -> bytes:
+        stamp = self._timestamps(topic)[position]
+        self._bag_reader.set_read_order(rosbag2_py.ReadOrder(reverse=True))
+        self._bag_reader.seek(stamp)
+        self._bag_reader.set_filter(StorageFilter(topics=[topic]))
+        if self._bag_reader.has_next():
+            _, data, _ = self._bag_reader.read_next()
+            self._bag_reader.reset_filter()
+            return data
+        else:
+            self._bag_reader.reset_filter()
+            return None
 
-_index_plugin_classes = [DictIndex]
+
+def as_lists(arrays) -> tuple:
+    """Compare arrays by their contents, arrays do not compare equal as a whole."""
+    return tuple(list(values) for values in arrays)
 
 
 def payload_of(data):
@@ -172,14 +191,11 @@ def bag_path(request, tmp_path_factory) -> Path:
 
 @pytest.fixture
 def bag(bag_path: Path) -> Rosbag2:
-    return Rosbag2(str(bag_path))
+    return Rosbag2(str(bag_path), index_plugin_classes=[DictIndex])
 
 
 @pytest.fixture
 def opened_index(bag: Rosbag2) -> Generator[DictIndex, None, None]:
-    # retain only DictIndex plugin
-    bag._index_plugin_classes = [DictIndex]
-
     index = bag._get_index()
     assert isinstance(index, DictIndex)
     yield index
@@ -297,14 +313,22 @@ def test_rosbag2_timestamps_come_from_the_index(
     """Rosbag2 answers the timestamp queries from the index, and nothing else."""
     entries = reader_entries(bag)
 
-    reads = []
+    reads_next = []
     read_next_ext = opened_index._bag_reader.read_next_ext
 
-    def counted(self):
-        reads.append(1)
+    def counted_read_next(self):
+        reads_next.append(1)
         return read_next_ext()
 
-    monkeypatch.setattr(type(opened_index._bag_reader), 'read_next_ext', counted)
+    reads_message_at = []
+    message_at = opened_index._message_at
+
+    def counted_message_at(self, topic, position):
+        reads_message_at.append(1)
+        return message_at(topic, position)
+
+    monkeypatch.setattr(type(opened_index._bag_reader), 'read_next_ext', counted_read_next)
+    monkeypatch.setattr(type(opened_index), '_message_at', counted_message_at)
 
     for topic, topic_entries in entries.items():
         stamps = [stamp for stamp, _ in topic_entries]
@@ -314,20 +338,21 @@ def test_rosbag2_timestamps_come_from_the_index(
             assert bag.get_entry_timestamp_after(Time(nanoseconds=probe), topic) == \
                 expected_stamp_after(stamps, probe)
         assert bag.get_entry_timestamp(Time(nanoseconds=stamps[-1] + 1), 'not_a_topic') is None
-    assert reads == []
+    assert reads_next == []
 
     # All topics of the bag at once, which is how the playhead is resolved
     assert bag.get_entry_timestamp(Time(nanoseconds=BASE_TIME_NS + STEP_NS)) == \
         BASE_TIME_NS + STEP_NS
     assert bag.get_entry_timestamp_after(Time(nanoseconds=BASE_TIME_NS + STEP_NS)) == \
         BASE_TIME_NS + STEP_NS + STEP_NS // 2
-    assert reads == []
+    assert reads_next == []
 
-    # Payloads are still right, and are read once per query
+    # Payloads are still right, and are read once per query (via the index)
     entry = bag.get_entry(Time(nanoseconds=BASE_TIME_NS + STEP_NS), TOPIC_A)
     assert (entry.timestamp, entry.data) == (
         BASE_TIME_NS + STEP_NS, dict(entries[TOPIC_A])[BASE_TIME_NS + STEP_NS])
-    assert len(reads) == 1
+    assert len(reads_next) == 0
+    assert len(reads_message_at) == 1
     assert bag.deserialize_entry(entry)[0].data == 'a1'
 
     timestamps = bag.entries_timestamps_in_range(
@@ -336,12 +361,13 @@ def test_rosbag2_timestamps_come_from_the_index(
         {topic: [stamp for stamp, _ in topic_entries
                  if BASE_TIME_NS <= stamp <= BASE_TIME_NS + 2 * STEP_NS]
          for topic, topic_entries in entries.items()}
-    assert len(reads) == 1
+    assert len(reads_next) == 0
+    assert len(reads_message_at) == 1
 
 
-def test_rosbag2_without_index_still_answers(bag: Rosbag2, monkeypatch):
+def test_rosbag2_without_index_still_answers(bag_path: Path):
     """Without a backend for index storage, Rosbag2 falls back to the reader."""
-    bag._index_plugin_classes = []
+    bag = Rosbag2(str(bag_path), index_plugin_classes=[])
     assert bag._get_index() is None
     assert bag.entries_timestamps_in_range(
         Time(nanoseconds=0), Time(nanoseconds=BASE_TIME_NS + 10 * STEP_NS)) is None
@@ -365,88 +391,56 @@ def test_rosbag2_without_index_still_answers(bag: Rosbag2, monkeypatch):
         assert Rosbag2(bag_dir).get_entry_timestamp(
             Time(nanoseconds=last), 'not_a_topic') is None
 
-#
-# def test_sqlite_index_merges_split_files(tmp_path):
-#     """Messages of one topic spread over several files are merged in order."""
-#     first = write_bag_or_skip(str(tmp_path / 'first'), 'sqlite3',
-#                               [m for i, m in enumerate(MESSAGES) if i % 2 == 0])
-#     second = write_bag_or_skip(str(tmp_path / 'second'), 'sqlite3',
-#                                [m for i, m in enumerate(MESSAGES) if i % 2])
-#
-#     files = data_files(first, SQLiteIndex) + data_files(second, SQLiteIndex)
-#     assert len(files) == 2
-#     index = SQLiteIndex(files)
-#     expected = expected_messages()
-#     try:
-#         assert index.stats() == IndexStats(len(expected), len(MESSAGES))
-#         for topic, entries_of_topic in expected.items():
-#             stamps = [stamp for stamp in entries_of_topic]
-#             assert list(index.timestamps(topic)) == stamps
-#             assert list(index.timestamps(topic)) == sorted(index.timestamps(topic))
-#             for stamp, payload in entries_of_topic:
-#                 assert index.entry_at(topic, stamp) == (payload, stamp)
-#             assert index.entry_at_or_before(
-#                 topic, stamps[-1] + STEP_NS) == (dict(entries_of_topic)[stamps[-1]], stamps[-1])
-#     finally:
-#         index.close()
-#
-#
-# def test_sqlite_index_refuses_to_index_anything_else(tmp_path, sqlite_bag):
-#     """A file that is not a rosbag2 SQLite3 bag must be refused, not guessed."""
-#     not_a_database = tmp_path / 'not_a.db3'
-#     not_a_database.write_bytes(b'this is not a sqlite database')
-#     with pytest.raises(SqliteIndexError):
-#         SQLiteIndex([str(not_a_database)])
-#
-#     foreign_database = tmp_path / 'foreign.db3'
-#     connection = sqlite3.connect(foreign_database)
-#     connection.execute('CREATE TABLE readings (stamp INTEGER, value REAL)')
-#     connection.commit()
-#     connection.close()
-#     with pytest.raises(SqliteIndexError):
-#         SQLiteIndex([str(foreign_database)])
-#
-#     missing = tmp_path / 'missing.db3'
-#     with pytest.raises(SqliteIndexError):
-#         SQLiteIndex([str(missing)])
-#
-#     # An index that failed to build holds nothing open
-#     index = SQLiteIndex(data_files(sqlite_bag, SQLiteIndex))
-#     index.close()
-#     with pytest.raises(SqliteIndexError):
-#         index.entry_at_or_before(TOPIC_A, BASE_TIME_NS)
-#
-#
-# def test_sqlite_index_never_writes_to_the_bag(sqlite_bag):
-#     index = SQLiteIndex(data_files(sqlite_bag, SQLiteIndex))
-#     try:
-#         with pytest.raises(sqlite3.OperationalError):
-#             index.files[0]._connection.execute('DELETE FROM messages')
-#         with pytest.raises((sqlite3.OperationalError, sqlite3.Warning)):
-#             index.files[0]._connection.execute('DROP TABLE messages')
-#     finally:
-#         index.close()
-#
-#
-# def test_sqlite_index_reads_from_several_threads_at_once(sqlite_bag):
-#     """Payload reads happen in one loader thread per topic in rqt_bag."""
-#     index = SQLiteIndex(data_files(sqlite_bag, SQLiteIndex))
-#     expected = expected_messages()
-#     failures = []
-#
-#     def read_topic(topic):
-#         for stamp, payload in expected[topic]:
-#             for _ in range(20):
-#                 if index.message_at(topic, stamp) != payload:
-#                     failures.append((topic, stamp))
-#
-#     try:
-#         threads = [threading.Thread(target=read_topic, args=(topic,))
-#                    for topic in expected for _ in range(3)]
-#         for thread in threads:
-#             thread.start()
-#         for thread in threads:
-#             thread.join()
-#         assert failures == []
-#     finally:
-#         index.close()
+
+@pytest.mark.parametrize('with_numpy', (True, False))
+def test_sorted_topic_index(with_numpy: bool, monkeypatch):
+    """Merging and sorting the arrays of a topic gives the order of the reader."""
+    if not with_numpy:
+        monkeypatch.setattr('rqt_bag.bag_index._load_numpy', lambda: None)
+
+    # an empty topic, e.g. one recorded but never published to
+    assert as_lists(sorted_topic_index([])) == ([], [], [])
+
+    # one file in timestamp order, the common case: the arrays are the index
+    ordered = (array('q', [1, 2, 3]), array('q', [7, 8, 9]), array('q', [0, 1, 2]))
+    assert as_lists(sorted_topic_index([ordered])) == as_lists(ordered)
+
+    # one file out of order, e.g. of a bag recorded by several publishers
+    unordered = (array('q', [3, 1, 2]), array('q', [9, 7, 8]), array('q', [2, 0, 1]))
+    assert as_lists(sorted_topic_index([unordered])) == as_lists(ordered)
+
+    # several files: messages sharing a timestamp keep the order they were read in
+    first = (array('q', [1, 5]), array('q', [0, 0]), array('q', [0, 1]))
+    second = (array('q', [1, 3]), array('q', [1, 1]), array('q', [0, 0]))
+    assert as_lists(sorted_topic_index([first, second])) == (
+        [1, 1, 3, 5], [0, 1, 1, 0], [0, 0, 0, 1])
+
+
+def test_rosbag2_entries_without_topic_hold_the_payload(bag: Rosbag2):
+    """
+    Verify that Entry.data is a payload, whichever topic the entry is of.
+
+    Without a topic the entry of whichever topic is nearest to the stamp is
+    returned, which takes a different path through the index than the entry of a
+    topic that is asked for by name.
+    """
+    stamp = Time(nanoseconds=BASE_TIME_NS + STEP_NS)
+    for entry in (bag.get_entry(stamp), bag.get_entry_after(stamp)):
+        assert entry is not None
+        assert entry.topic in (TOPIC_A, TOPIC_B)
+        assert isinstance(entry.data, bytes)
+        assert bag.deserialize_entry(entry)[0].data in ('a1', 'b1')
+
+
+def test_index_can_be_switched_off(bag_path: Path, monkeypatch):
+    """Reading a bag through its storage plugin only stays possible on purpose."""
+    monkeypatch.setenv(DISABLE_INDEX_ENVIRONMENT_VARIABLE, '1')
+    monkeypatch.setattr('rqt_bag.rosbag2._index_plugin_classes', [DictIndex])
+    assert get_index_plugin_classes() == []
+    bag = Rosbag2(str(bag_path))
+    assert bag._get_index() is None
+    assert bag.entries_timestamps_in_range(
+        Time(nanoseconds=0), Time(nanoseconds=BASE_TIME_NS + 10 * STEP_NS)) is None
+    entry = bag.get_entry(Time(nanoseconds=BASE_TIME_NS), TOPIC_A)
+    assert entry is not None
+    assert bag.deserialize_entry(entry)[0].data == 'a0'

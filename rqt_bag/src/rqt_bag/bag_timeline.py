@@ -388,15 +388,15 @@ class BagTimeline(QGraphicsScene):
 
         return
 
-    def get_entries_timestamps(self, topics: str | Iterable[str],
+    def get_entries_timestamps(self, topics: Iterable[str],
                                start_stamp: Time, end_stamp: Time,
                                progress_cb: Callable[[int], None] | None = None) \
             -> dict[str, list[float]]:
         """
         Get the message timestamps in a given range for each topic.
 
-        Bags are queried through their MCAP message index when available.
-        The returned stamps are sorted per topic.
+        Bags are queried through their message index when available, which reads
+        no message payload at all.  The returned stamps are sorted per topic.
 
         :param topics: list of topics to query
         :param start_stamp: stamp to start at

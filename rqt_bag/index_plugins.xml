@@ -1,3 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+SPDX-License-Identifier: BSD-3-Clause
+SPDX-FileCopyrightText: Open Robotics
+-->
 <library path="src">
   <class name="SQLiteIndexPlugin" type="rqt_bag.sqlite_index.SQLiteIndexPlugin" base_class_type="rqt_bag::BagIndexPlugin">
     <description>

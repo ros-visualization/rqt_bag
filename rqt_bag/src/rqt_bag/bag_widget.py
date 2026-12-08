@@ -85,7 +85,8 @@ class BagLoader(QObject):
         qsettings = QSettings(
             QSettings.Format.IniFormat, QSettings.Scope.UserScope, 'ros.org', 'rqt_gui')
         settings = Settings(SettingsProxy(qsettings), 'plugin_manager')
-        self._bag_index_settings = (
+        # cache of the discovery of the bag index plugins, see Rosbag2.__init__
+        self._plugin_discovery_cache_settings = (
             settings.get_settings('discovery_data').get_settings('rqt_bag_index'))
 
         # Opening a bag cannot be interrupted. A daemon thread can be left behind
@@ -109,7 +110,8 @@ class BagLoader(QObject):
                 return
             bag, error = None, None
             try:
-                bag = Rosbag2(filename, index_cache_settings=self._bag_index_settings)
+                bag = Rosbag2(
+                    filename, plugin_cache_settings=self._plugin_discovery_cache_settings)
             except Exception as ex:
                 error = str(ex)
             try:
