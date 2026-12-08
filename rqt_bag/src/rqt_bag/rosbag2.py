@@ -231,7 +231,8 @@ class Rosbag2:
             if next_entry.timestamp <= t_end.nanoseconds:
                 if progress_cb is not None:
                     num_entries += 1
-                    new_progress = int(100.0 * (float(num_entries) / estimated_num_entries))
+                    new_progress = bag_helper.progress_percent(
+                        num_entries, estimated_num_entries)
                     if new_progress != progress:
                         progress_cb(new_progress)
                         progress = new_progress
@@ -269,9 +270,12 @@ class Rosbag2:
         else:
             topics = [topic] if topic is not None else []
 
-        range_duration = t_end - t_start
-        bag_duration = self.get_latest_timestamp() - self.get_earliest_timestamp()
-        fraction = bag_helper.to_sec(range_duration) / bag_helper.to_sec(bag_duration)
+        range_duration = bag_helper.to_sec(t_end - t_start)
+        bag_duration = bag_helper.to_sec(
+            self.get_latest_timestamp() - self.get_earliest_timestamp())
+        # All messages of a bag with a single message, or with several messages with the
+        # same timestamp, are at one instant; assume that the range contains it.
+        fraction = range_duration / bag_duration if bag_duration > 0.0 else 1.0
 
         num_messages = 0
         for t_info in self.metadata.topics_with_message_count:

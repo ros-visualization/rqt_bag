@@ -351,7 +351,8 @@ class BagTimeline(QGraphicsScene):
 
                 if progress_cb is not None:
                     num_entries += 1
-                    new_progress = int(100.0 * (float(num_entries) / estimated_num_entries))
+                    new_progress = bag_helper.progress_percent(
+                        num_entries, estimated_num_entries)
                     if new_progress != progress:
                         progress_cb(new_progress)
                         progress = new_progress
