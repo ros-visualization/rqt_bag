@@ -32,6 +32,8 @@
 import gc
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 
 import pytest
 from rclpy.serialization import serialize_message
@@ -39,6 +41,8 @@ from rclpy.time import Time
 
 import rosbag2_py
 
+from rqt_bag.bag_index import BagNotSupported
+from rqt_bag.mcap_index import McapIndex
 from rqt_bag.rosbag2 import Rosbag2
 from rqt_bag.sqlite_index import SQLiteIndex
 from std_msgs.msg import String
@@ -116,7 +120,8 @@ def expected_messages():
 
 
 def sqlite_index(bag_dir: str):
-    bag = Rosbag2(bag_dir)
+    # the bag is opened without index plugins, the index is built explicitly below
+    bag = Rosbag2(bag_dir, index_plugin_classes=[])
     return SQLiteIndex(Path(bag_dir), bag.metadata, bag.reader), bag
 
 
@@ -165,10 +170,10 @@ def test_index_boundaries(plain_bag):
 
 def test_index_multiple_files(plain_bag, tmp_path):
     """The index merges the topics of several files sorted by timestamp."""
-    bag = Rosbag2(plain_bag)
+    bag = Rosbag2(plain_bag, index_plugin_classes=[])
     second_dir = str(tmp_path / 'second')
     write_bag(second_dir, [(TOPIC_A, 'later', BASE_TIME_NS + 100 * STEP_NS)])
-    bag2 = Rosbag2(second_dir)
+    bag2 = Rosbag2(second_dir, index_plugin_classes=[])
     bag.metadata.relative_file_paths += [
         os.path.join(second_dir, p) for p in bag2.metadata.relative_file_paths]
     index = SQLiteIndex(Path(plain_bag), bag.metadata, bag.reader)
@@ -181,10 +186,58 @@ def test_index_multiple_files(plain_bag, tmp_path):
     assert ts == BASE_TIME_NS + 100 * STEP_NS
 
 
+def test_index_progress(plain_bag, tmp_path):
+    bag = Rosbag2(plain_bag, index_plugin_classes=[])
+    second_dir = str(tmp_path / 'second')
+    write_bag(second_dir, [(TOPIC_A, 'later', BASE_TIME_NS + 100 * STEP_NS)])
+    bag2 = Rosbag2(second_dir, index_plugin_classes=[])
+    bag.metadata.relative_file_paths += [
+        os.path.join(second_dir, p) for p in bag2.metadata.relative_file_paths]
+    progress = []
+    index = SQLiteIndex(Path(plain_bag), bag.metadata, bag.reader,
+                        progress_cb=progress.append)
+    index.close()
+    assert progress == [0, 50, 100]
+
+
+def test_index_without_numpy(plain_bag, monkeypatch):
+    """Without numpy the entries are sorted by the plain Python code path."""
+    monkeypatch.setattr('rqt_bag.bag_index._load_numpy', lambda: None)
+    index, _ = sqlite_index(plain_bag)
+    for topic, expected_entries in expected_messages().items():
+        stamps = index.timestamps(topic)
+        assert list(stamps) == [ts for ts, _ in expected_entries]
+        assert list(stamps) == sorted(stamps)
+
+
+def test_index_reports_truncated_messages(plain_bag, monkeypatch):
+    """A packed message index that holds fewer messages than it announces is refused."""
+    monkeypatch.setattr(
+        'rqt_bag.sqlite_index._SELECT_MESSAGES',
+        'SELECT topic_id, COUNT(*), substr(group_concat('
+        "printf('%016x%016x', timestamp, ROWID), ''), 5) "
+        'FROM messages GROUP BY topic_id')
+    with pytest.raises(BagNotSupported):
+        sqlite_index(plain_bag)
+
+
+def test_index_reports_unknown_topic(plain_bag, tmp_path):
+    """Messages of a topic that the topics table does not know are refused."""
+    broken_dir = tmp_path / 'broken'
+    shutil.copytree(plain_bag, broken_dir)
+    connection = sqlite3.connect(next(broken_dir.glob('*.db3')))
+    connection.execute('UPDATE messages SET topic_id = 4242 WHERE ROWID = 1')
+    connection.commit()
+    connection.close()
+    with pytest.raises(BagNotSupported):
+        sqlite_index(str(broken_dir))
+
+
 @pytest.mark.parametrize('bag_fixture', ['plain_bag', 'message_compressed_bag'])
 def test_rosbag2_get_entry_matches_plugin(bag_fixture, request):
     bag_dir = request.getfixturevalue(bag_fixture)
-    bag = Rosbag2(bag_dir)
+    bag = Rosbag2(bag_dir, index_plugin_classes=[SQLiteIndex])
+    assert isinstance(bag._get_index(), SQLiteIndex)
     expected = expected_messages()
     expected_data = {}
     for topic, data, timestamp in MESSAGES:
@@ -203,7 +256,8 @@ def test_rosbag2_get_entry_matches_plugin(bag_fixture, request):
 @pytest.mark.parametrize('bag_fixture', ['plain_bag', 'message_compressed_bag'])
 def test_entries_timestamps_in_range_matches_generator(bag_fixture, request):
     bag_dir = request.getfixturevalue(bag_fixture)
-    bag = Rosbag2(bag_dir)
+    bag = Rosbag2(bag_dir, index_plugin_classes=[SQLiteIndex])
+    assert isinstance(bag._get_index(), SQLiteIndex)
     start = Time(nanoseconds=BASE_TIME_NS)
     end = Time(nanoseconds=BASE_TIME_NS + 10 * STEP_NS)
     fast = bag.entries_timestamps_in_range(start, end, [TOPIC_A, TOPIC_B])
@@ -230,7 +284,6 @@ def test_other_storage_gets_its_own_index(tmp_path, monkeypatch):
     del writer
     gc.collect()
 
-    bag = Rosbag2(bag_dir)
+    bag = Rosbag2(bag_dir, index_plugin_classes=[SQLiteIndex, McapIndex])
     assert bag.metadata.storage_identifier == 'mcap'
-    assert bag._get_index() is not None
-    assert not isinstance(bag._get_index(), SQLiteIndex)
+    assert isinstance(bag._get_index(), McapIndex)
