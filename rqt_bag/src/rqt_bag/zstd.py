@@ -38,7 +38,7 @@ _ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 # The codec found by _import_zstd(), or the reason why there is none. Both are
 # computed once: _DECOMPRESS stays None while the search has not been run yet or
 # when it failed, and _UNAVAILABLE_REASON is not None only when it failed.
-_DECOMPRESS: Callable[[bytes], bytes] | None = None
+_DECOMPRESS: Callable[[bytes, int | None], bytes] | None = None
 _UNAVAILABLE_REASON: str | None = None
 
 
@@ -81,11 +81,20 @@ def _import_zstd():
         return
 
     try:
-        from zstd import decompress
-        _DECOMPRESS = decompress
+        from zstandard import ZstdDecompressor, ZstdError as ZstandardZstdError
+
+        decompressor = ZstdDecompressor()
+
+        def decompress_with_zstandard(data: bytes, uncompressed_size: int | None = None) -> bytes:
+            try:
+                return decompressor.decompress(data, max_output_size=uncompressed_size or 0)
+            except ZstandardZstdError as e:
+                raise ZstdError(f'zstandard decompression failed: {e}') from e
+
+        _DECOMPRESS = decompress_with_zstandard
         return
-    except ImportError as e:
-        reason = f'zstd module unavailable: {e}'
+    except Exception as e:
+        reason = f'zstandard module unavailable: {e}'
 
     try:
         import ctypes
@@ -114,18 +123,22 @@ def _import_zstd():
             [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
         libzstd.ZSTD_isError.restype = ctypes.c_uint
         libzstd.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        libzstd.ZSTD_getErrorName.restype = ctypes.c_char_p
+        libzstd.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
 
-        def decompress_with_libzstd(data: bytes) -> bytes:
+        def decompress_with_libzstd(data: bytes, content_size: int | None = None) -> bytes:
             """Decompress a zstd frame that declares its content size."""
-            content_size = libzstd.ZSTD_getFrameContentSize(data, len(data))
-            if content_size in (ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN):
-                raise ZstdError('zstd frame without content size')
+            if content_size is None:
+                content_size = libzstd.ZSTD_getFrameContentSize(data, len(data))
+                if content_size in (ZSTD_CONTENTSIZE_ERROR, ZSTD_CONTENTSIZE_UNKNOWN):
+                    raise ZstdError('zstd frame without content size')
             if content_size == 0:
                 return b''
             dst = ctypes.create_string_buffer(int(content_size))
             written = libzstd.ZSTD_decompress(dst, len(dst), data, len(data))
             if libzstd.ZSTD_isError(written):
-                raise ZstdError('zstd decompression failed')
+                e = libzstd.ZSTD_getErrorName(written).decode()
+                raise ZstdError(f'zstd decompression failed: {e}')
             return dst.raw[:written]
         _DECOMPRESS = decompress_with_libzstd
     except (OSError, AttributeError) as e:
@@ -135,11 +148,11 @@ def _import_zstd():
         raise ZstdError(_UNAVAILABLE_REASON) from e
 
 
-def decompress(data: bytes) -> bytes:
+def decompress(data: bytes, uncompressed_size: int | None = None) -> bytes:
     """Decompress a ZSTD-compressed frame."""
     _import_zstd()
     try:
-        return _DECOMPRESS(data)
+        return _DECOMPRESS(data, uncompressed_size)
     except ZstdError:
         raise
     except Exception as e:

@@ -450,16 +450,20 @@ class _McapFile(ArrayBackedIndexFile):
         if Opcode(header[0]) != Opcode.CHUNK:
             raise McapIndexError(f'{self.path}: invalid chunk record')
         offset = 9 + 8 + 8
-        offset += 8  # uncompressed size, validated below against the records
+        uncompressed_size = _UNPACK_U64(header, offset)[0]
+        offset += 8
         offset += 4  # CRC of the uncompressed records
         compression, offset = _UNPACK_STRING(header, offset, 8)
         _, offset, records = self._read_sized_buffer(
             chunk.start + offset, max_data_offset=chunk.start + chunk.length)
         if compression == 'zstd' and is_zstd_compressed(records) and has_zstd():
             try:
-                records = decompress(records)
+                records = decompress(records, uncompressed_size)
             except ZstdError as e:
                 raise McapIndexError(f'{self.path}: error decompressing chunk: {e}') from e
+            if len(records) != uncompressed_size:
+                raise McapIndexError(f'{self.path}: decompressed chunk size {len(records)} '
+                                     f'does not match uncompressed size {uncompressed_size}')
         elif compression not in ('', 'none'):
             raise McapIndexError(f'{self.path}: unsupported chunk compression {compression!r}')
 

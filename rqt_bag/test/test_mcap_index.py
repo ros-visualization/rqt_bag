@@ -104,6 +104,26 @@ def chunk_compressed_bag(tmp_path):
                      storage_config={'compression': 'Zstd'})
 
 
+def test_chunk_decompression_uses_uncompressed_size(chunk_compressed_bag, monkeypatch):
+    """The decompressor receives the uncompressed size from the chunk header."""
+    path = next(Path(chunk_compressed_bag).glob('*.mcap'))
+    file = _McapFile(path)
+    chunk = file.chunks[0]
+    expected_size = int.from_bytes(file._read_at(chunk.start + 9 + 8 + 8, 8), 'little')
+
+    from rqt_bag.zstd import decompress as decompress_zstd
+
+    def checked_decompress(data, uncompressed_size):
+        assert uncompressed_size == expected_size
+        return decompress_zstd(data, uncompressed_size)
+
+    monkeypatch.setattr('rqt_bag.mcap_index.decompress', checked_decompress)
+    try:
+        assert file._read_chunk_records(0)
+    finally:
+        file.close()
+
+
 @pytest.fixture
 def message_compressed_bag(tmp_path):
     return write_bag(
