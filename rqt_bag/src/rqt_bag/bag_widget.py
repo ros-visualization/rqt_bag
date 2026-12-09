@@ -31,6 +31,7 @@ import os
 import queue
 import threading
 import time
+from typing import Callable
 
 from ament_index_python import get_resource
 
@@ -86,7 +87,7 @@ class BagLoader(QObject):
             QSettings.Format.IniFormat, QSettings.Scope.UserScope, 'ros.org', 'rqt_gui')
         settings = Settings(SettingsProxy(qsettings), 'plugin_manager')
         # cache of the discovery of the bag index plugins, see Rosbag2.__init__
-        self._plugin_discovery_cache_settings = (
+        self._index_plugin_cache_settings = (
             settings.get_settings('discovery_data').get_settings('rqt_bag_index'))
 
         # Opening a bag cannot be interrupted. A daemon thread can be left behind
@@ -96,22 +97,24 @@ class BagLoader(QObject):
     def start(self):
         self._thread.start()
 
-    def load(self, filename):
-        self._filenames.put(filename)
+    def load(self, filename, index_progress_cb: Callable[[int], None] | None = None):
+        self._filenames.put((filename, index_progress_cb))
 
     def stop(self):
-        self._filenames.put(None)
+        self._filenames.put((None, None))
         self._thread.join(2.0)
 
     def _run(self):
         while True:
-            filename = self._filenames.get()
+            filename, progress_cb = self._filenames.get()
             if filename is None:
                 return
             bag, error = None, None
             try:
                 bag = Rosbag2(
-                    filename, plugin_cache_settings=self._plugin_discovery_cache_settings)
+                    filename,
+                    index_plugin_cache_settings=self._index_plugin_cache_settings,
+                    index_progress_cb=progress_cb)
             except Exception as ex:
                 error = str(ex)
             try:
@@ -381,7 +384,12 @@ class BagWidget(QWidget):
         #  shown
         # self.progress_bar.setRange(0, 0)
         self.set_status_text.emit(f"Loading '{os.path.split(filename)[0]}' ...")
-        self._bag_loader.load(filename)
+
+        def index_progress_cb(progress: int):
+            self.set_status_text.emit(
+                f"Building bag index '{os.path.split(filename)[0]}': {progress}%")
+
+        self._bag_loader.load(filename, index_progress_cb)
 
     def _bag_opened(self, bag, filename, error):
         """Add a bag opened by the loader thread to the timeline."""

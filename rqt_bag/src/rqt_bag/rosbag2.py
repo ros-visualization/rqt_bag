@@ -114,7 +114,8 @@ class Rosbag2:
 
     def __init__(self, bag_path: str, recording=False, topics={},
                  serialization_format='cdr', storage_id=get_default_storage_id(),
-                 plugin_cache_settings=None, index_plugin_classes=None):
+                 index_plugin_cache_settings=None, index_plugin_classes=None,
+                 index_progress_cb: Callable[[int], None] | None = None):
         self.bag_path: str = bag_path
         self.reader: BagReader | None = None
         self._logger = logging.get_logger('rqt_bag.Rosbag2')
@@ -122,6 +123,7 @@ class Rosbag2:
         self._index_built: bool = False
         self._index_lock = threading.Lock()
         self._index_plugin_classes: Sequence[type[BagIndex]] = []
+        self._index_build_progress_cb = index_progress_cb
 
         if recording:
             self.metadata = rosbag2_py.BagMetadata()
@@ -154,7 +156,7 @@ class Rosbag2:
                 sort_by=rosbag2_py.ReadOrderSortBy.ReceivedTimestamp,
                 reverse=False)
             self._index_plugin_classes = list(
-                get_index_plugin_classes(plugin_cache_settings)
+                get_index_plugin_classes(index_plugin_cache_settings)
                 if index_plugin_classes is None else index_plugin_classes)
 
             # Build the index. Errors are logged and leave the bag without an index.
@@ -194,7 +196,8 @@ class Rosbag2:
                     self._logger.info(
                         f'Trying to load {index_class.__name__} index of {self.bag_path}')
                     start = time.perf_counter()
-                    self._index = index_class(bag_path, self.metadata, self.reader)
+                    self._index = index_class(
+                        bag_path, self.metadata, self.reader, self._index_build_progress_cb)
                     duration = time.perf_counter() - start
                     stats = self._index.stats()
                     self._logger.info(

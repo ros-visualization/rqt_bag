@@ -93,16 +93,21 @@ PROBE_STAMPS = [
 class DictIndex(BagIndex):
     """A minimal backend written as any third party would write one."""
 
-    def __init__(self, bag_path: Path, bag_metadata: BagMetadata, bag_reader: BagReader):
+    def __init__(self, bag_path: Path, bag_metadata: BagMetadata, bag_reader: BagReader,
+                 progress_cb: Callable[[int], None] | None = None):
         super().__init__(bag_path, bag_metadata, bag_reader)
         self.messages = {}
         self.do_not_count = False
         index_path = bag_path.joinpath('index.dict')
         if index_path.exists():
+            if progress_cb:
+                progress_cb(0)
             with open(index_path) as f:
                 for line in f:
                     topic, timestamp = line.rstrip('\n').split('\t')
                     self.messages.setdefault(topic, []).append(int(timestamp))
+            if progress_cb:
+                progress_cb(100)
 
     @staticmethod
     @override
