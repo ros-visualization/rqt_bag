@@ -34,6 +34,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 from rclpy.serialization import serialize_message
@@ -44,7 +46,7 @@ import rosbag2_py
 from rqt_bag.bag_index import BagNotSupported
 from rqt_bag.mcap_index import McapIndex
 from rqt_bag.rosbag2 import Rosbag2
-from rqt_bag.sqlite_index import SQLiteIndex
+from rqt_bag.sqlite_index import _PACKED_DIGITS, _SqliteFile, SQLiteIndex
 from std_msgs.msg import String
 
 TOPIC_A = '/alpha'
@@ -231,6 +233,207 @@ def test_index_reports_unknown_topic(plain_bag, tmp_path):
     connection.close()
     with pytest.raises(BagNotSupported):
         sqlite_index(str(broken_dir))
+
+
+def _lower_string_limit(monkeypatch, length):
+    """
+    Make SQLite refuse values longer than the given number of bytes.
+
+    That limit is what a topic of more than 31 million messages runs into when
+    SQLite concatenates its packed message index, so lowering it asks the same
+    code path of a small bag.
+    """
+    open_file = _SqliteFile._open
+
+    def _open(self):
+        connection = open_file(self)
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, length)
+        return connection
+
+    monkeypatch.setattr(_SqliteFile, '_open', _open)
+
+
+@pytest.mark.parametrize('length, expected', [
+    (1_000_000_000, 3_906_250),  # the default limit of SQLite
+    (_PACKED_DIGITS * 8 * 4, 4),
+    (_PACKED_DIGITS * 8, 1),
+    (_PACKED_DIGITS, 1),
+])
+def test_the_batch_size_follows_the_string_limit(plain_bag, monkeypatch, length, expected):
+    """Messages are read in as big batches as this SQLite allows, and never bigger."""
+    _lower_string_limit(monkeypatch, length)
+    index_file = _SqliteFile(next(Path(plain_bag).glob('*.db3')))
+    try:
+        assert index_file._messages_per_batch() == expected
+    finally:
+        index_file.close()
+
+
+def test_a_topic_too_long_for_one_value_is_indexed_in_batches(plain_bag, monkeypatch):
+    """The batches of a message index are put back into one index of the bag."""
+    _lower_string_limit(monkeypatch, _PACKED_DIGITS * 8 * 3)  # batches of 3 messages
+    index, _ = sqlite_index(plain_bag)
+    for topic, expected_entries in expected_messages().items():
+        stamps = index.timestamps(topic)
+        assert list(stamps) == [ts for ts, _ in expected_entries]
+        assert list(stamps) == sorted(stamps)
+        for expected_ts, expected_data in expected_entries:
+            assert index.message_at(topic, expected_ts) == expected_data
+
+
+def test_batches_report_the_progress_of_the_file(plain_bag, monkeypatch):
+    """A file that is read in batches reports how far it got in between them."""
+    _lower_string_limit(monkeypatch, _PACKED_DIGITS * 8 * 3)  # batches of 3 messages
+    bag = Rosbag2(plain_bag, index_plugin_classes=[])
+    progress = []
+    SQLiteIndex(Path(plain_bag), bag.metadata, bag.reader, progress_cb=progress.append).close()
+    assert progress[0] == 0
+    assert progress[-1] == 100
+    assert progress == sorted(progress)
+    assert len(progress) > 3
+
+
+def test_rowids_that_are_not_used_are_skipped(plain_bag, tmp_path, monkeypatch):
+    """Messages behind a hole in the rowids of a file are indexed too."""
+    gapped_dir = tmp_path / 'gapped'
+    shutil.copytree(plain_bag, gapped_dir)
+    connection = sqlite3.connect(next(gapped_dir.glob('*.db3')))
+    connection.execute('UPDATE messages SET id = id + 100 WHERE id > 30')
+    connection.commit()
+    connection.close()
+    _lower_string_limit(monkeypatch, _PACKED_DIGITS * 8 * 3)  # batches of 3 rowids
+    index, _ = sqlite_index(str(gapped_dir))
+    for topic, expected_entries in expected_messages().items():
+        stamps = index.timestamps(topic)
+        assert list(stamps) == [ts for ts, _ in expected_entries]
+        for expected_ts, expected_data in expected_entries:
+            assert index.message_at(topic, expected_ts) == expected_data
+
+
+# Number of messages of the wal_bag fixture that only the log holds.
+WAL_ROWS = 7
+
+# Rewrites a bag in WAL mode and exits without closing the connection, which is
+# what a recorder that was killed leaves behind.
+_WAL_CHILD = r"""
+import os
+import sqlite3
+import sys
+
+path, rows, payload = sys.argv[1], int(sys.argv[2]), bytes.fromhex(sys.argv[3])
+connection = sqlite3.connect(path)
+connection.execute('PRAGMA journal_mode=WAL')
+connection.execute('PRAGMA synchronous=NORMAL')
+topic_id, newest = connection.execute(
+    'SELECT topic_id, MAX(timestamp) FROM messages').fetchone()
+connection.executemany('INSERT INTO messages(timestamp, topic_id, data) VALUES (?, ?, ?)',
+                       [(newest + (index + 1) * 1_000_000_000, topic_id, payload)
+                        for index in range(rows)])
+connection.commit()
+os._exit(0)
+"""
+
+
+@pytest.fixture
+def wal_bag(plain_bag, tmp_path):
+    """
+    Copy of a bag whose database is in WAL mode with an uncheckpointed log.
+
+    rosbag2 writes that state with its resilient storage preset, and it is what
+    a killed recorder leaves behind: the newest messages of the bag are only in
+    the .db3-wal file next to the database, not in the database.
+    """
+    directory = tmp_path / 'wal'
+    shutil.copytree(plain_bag, directory)
+    message = String()
+    message.data = 'only in the log'
+    subprocess.run(
+        [sys.executable, '-c', _WAL_CHILD, str(next(directory.glob('*.db3'))),
+         str(WAL_ROWS), bytes(serialize_message(message)).hex()],
+        check=True)
+    return directory
+
+
+def _bag_files(directory):
+    """
+    Return the content of the files the bag is made of.
+
+    The -shm file a database in WAL mode has next to it is SQLite's scratch
+    space, which even a read-only connection may write to, so it is left out:
+    only the database and its log say whether the bag was changed.
+    """
+    return {path.name: path.read_bytes() for path in sorted(directory.glob('*.db3*'))
+            if not path.name.endswith('-shm')}
+
+
+def test_a_bag_left_in_wal_mode_is_indexed(plain_bag, wal_bag):
+    """
+    The messages an uncheckpointed write-ahead log holds are indexed.
+
+    The bag has to be left exactly as it was: a read-write connection can
+    checkpoint the log into the database, which rewrites the bag and removes the
+    files of the log, and no reader of the copied bag is left open here, so that
+    such a connection would be the last one to the bag.  The metadata of the bag
+    it was copied from is the metadata of the copy, down to the file it holds.
+    """
+    before = _bag_files(wal_bag)
+    index = SQLiteIndex(wal_bag, Rosbag2(plain_bag, index_plugin_classes=[]).metadata, None)
+
+    connection = sqlite3.connect(f'{next(wal_bag.glob("*.db3")).as_uri()}?mode=ro', uri=True)
+    topics = connection.execute('SELECT id, name FROM topics').fetchall()
+    expected = {
+        topic: connection.execute(
+            'SELECT timestamp, data FROM messages WHERE topic_id = ?'
+            ' ORDER BY timestamp, ROWID', (topic_id,)).fetchall()
+        for topic_id, topic in topics}
+    connection.close()
+
+    # the messages of the log are part of the bag, and of its index
+    assert sum(len(rows) for rows in expected.values()) == len(MESSAGES) + WAL_ROWS
+    for topic, rows in expected.items():
+        assert list(index.timestamps(topic)) == [timestamp for timestamp, _ in rows]
+        for timestamp, data in rows:
+            assert index.message_at(topic, timestamp) == bytes(data)
+
+    index.close()
+    assert _bag_files(wal_bag) == before
+
+
+def test_a_bag_that_cannot_read_its_log_is_declined(wal_bag, tmp_path):
+    """
+    A bag whose write-ahead log cannot be read is declined with a reason.
+
+    It is not mistaken for a bag with a broken message index, and the storage
+    plugin reads it instead. Connecting read-only succeeds for such a bag, and
+    SQLite only refuses the first read, because reading the log needs the shared
+    memory file next to it, which is deleted here and cannot be created again.
+    A bag of another folder is used, because a bag this process has open shares
+    its log with the connections of the process.
+    """
+    locked_dir = tmp_path / 'locked'
+    shutil.copytree(wal_bag, locked_dir)
+    database = next(locked_dir.glob('*.db3'))
+    Path(f'{database}-shm').unlink()
+    locked_dir.chmod(0o555)
+    try:
+        connection = sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True)
+        try:
+            with pytest.raises(sqlite3.Error):
+                connection.execute('SELECT COUNT(*) FROM messages').fetchall()
+        finally:
+            connection.close()
+
+        bag = Rosbag2(str(wal_bag), index_plugin_classes=[])
+        bag.metadata.relative_file_paths = [database.name]
+        with pytest.raises(BagNotSupported) as declined:
+            SQLiteIndex(locked_dir, bag.metadata, bag.reader)
+    finally:
+        locked_dir.chmod(0o755)
+
+    reason = str(declined.value)
+    assert 'cannot be read' in reason
+    assert 'write-ahead log' in reason
+    assert _bag_files(locked_dir) == _bag_files(wal_bag)
 
 
 @pytest.mark.parametrize('bag_fixture', ['plain_bag', 'message_compressed_bag'])

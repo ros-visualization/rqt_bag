@@ -277,24 +277,24 @@ class Rosbag2:
             if topic:
                 if topic in index:
                     hit = index.entry_at_or_before(topic, timestamp.nanoseconds)
-                    if hit is not None:
-                        data, entry_timestamp = hit
-                        return Entry(topic, data, entry_timestamp)
+                    if hit is None:
+                        return None
+                    data, entry_timestamp = hit
+                    return Entry(topic, data, entry_timestamp)
                 else:
                     # The index knows every message of the bag: a topic it does not
                     # list holds no message here, no need to read the bag to learn that.
                     return None
             else:
                 hit = index.any_timestamp_at_or_before(timestamp.nanoseconds)
-                if hit is not None:
-                    _, topic = hit
-                    entry = index.entry_at_or_before(topic, timestamp.nanoseconds)
-                    if entry is None:
-                        return None
-                    data, entry_timestamp = entry
-                    return Entry(topic, data, entry_timestamp)
-                else:
+                if hit is None:
                     return None
+                _, topic = hit
+                entry = index.entry_at_or_before(topic, timestamp.nanoseconds)
+                if entry is None:
+                    return None
+                data, entry_timestamp = entry
+                return Entry(topic, data, entry_timestamp)
 
         self.reader.set_read_order(rosbag2_py.ReadOrder(reverse=True))
         self.reader.seek(timestamp.nanoseconds)
@@ -320,24 +320,24 @@ class Rosbag2:
             if topic:
                 if topic in index:
                     hit = index.entry_after(topic, timestamp.nanoseconds)
-                    if hit is not None:
-                        data, entry_timestamp = hit
-                        return Entry(topic, data, entry_timestamp)
+                    if hit is None:
+                        return None
+                    data, entry_timestamp = hit
+                    return Entry(topic, data, entry_timestamp)
                 else:
                     # The index knows every message of the bag: a topic it does not
                     # list holds no message here, no need to read the bag to learn that.
                     return None
             else:
                 hit = index.any_timestamp_after(timestamp.nanoseconds)
-                if hit is not None:
-                    _, topic = hit
-                    entry = index.entry_after(topic, timestamp.nanoseconds)
-                    if entry is None:
-                        return None
-                    data, entry_timestamp = entry
-                    return Entry(topic, data, entry_timestamp)
-                else:
+                if hit is None:
                     return None
+                _, topic = hit
+                entry = index.entry_after(topic, timestamp.nanoseconds)
+                if entry is None:
+                    return None
+                data, entry_timestamp = entry
+                return Entry(topic, data, entry_timestamp)
 
         self.reader.set_read_order(rosbag2_py.ReadOrder(reverse=False))
         self.reader.seek(timestamp.nanoseconds + 1)
@@ -364,7 +364,7 @@ class Rosbag2:
         :returns: timestamp of the entry in nanoseconds; None if there is none
         """
         if not self.reader:
-            self._logger.warn('get_entry_timestamp - ' + WRITE_ONLY_MSG)
+            self._logger.warning('get_entry_timestamp - ' + WRITE_ONLY_MSG)
             return None
 
         index = self._get_index()
@@ -392,7 +392,7 @@ class Rosbag2:
         :returns: timestamp of the entry in nanoseconds; None if there is none
         """
         if not self.reader:
-            self._logger.warn('get_entry_timestamp_after - ' + WRITE_ONLY_MSG)
+            self._logger.warning('get_entry_timestamp_after - ' + WRITE_ONLY_MSG)
             return None
 
         index = self._get_index()
