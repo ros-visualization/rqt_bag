@@ -222,7 +222,7 @@ class _McapFile(ArrayBackedIndexFile):
         else:
             length = _UNPACK_U64(record_header)[0]
 
-        if max_data_offset is not None and offset + length > max_data_offset:
+        if max_data_offset is not None and offset + size + length > max_data_offset:
             raise McapIndexError(f'{self.path}: record exceeds the maximum data offset')
 
         if data is None:
@@ -456,7 +456,7 @@ class _McapFile(ArrayBackedIndexFile):
         compression, offset = _UNPACK_STRING(header, offset, 8)
         _, offset, records = self._read_sized_buffer(
             chunk.start + offset, max_data_offset=chunk.start + chunk.length)
-        if compression == 'zstd' and is_zstd_compressed(records) and has_zstd():
+        if compression.lower() == 'zstd' and is_zstd_compressed(records) and has_zstd():
             try:
                 records = decompress(records, uncompressed_size)
             except ZstdError as e:
