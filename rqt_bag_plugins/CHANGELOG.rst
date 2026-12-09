@@ -2,6 +2,12 @@
 Changelog for package rqt_bag_plugins
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.2.7 (2026-12-08)
+------------------
+
+* Avoid failing on unknown message types in image timeline renderer and plot view (`#223 <https://github.com/ros-visualization/rqt_bag/issues/223>`_) (`#226 <https://github.com/ros-visualization/rqt_bag/issues/226>`_)
+* Contributors: Alejandro Hernández Cordero, Martin Pecka
+
 2.2.6 (2026-10-22)
 ------------------
 

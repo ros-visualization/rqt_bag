@@ -2,6 +2,15 @@
 Changelog for package rqt_bag
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.2.7 (2026-12-08)
+------------------
+
+* Fix division by zero when indexing bags of zero duration (`#245 <https://github.com/ros-visualization/rqt_bag/issues/245>`_) (`#252 <https://github.com/ros-visualization/rqt_bag/issues/252>`_)
+* Fix timeline clicks being ignored right after ``rqt_bag`` starts (`#237 <https://github.com/ros-visualization/rqt_bag/issues/237>`_) (`#248 <https://github.com/ros-visualization/rqt_bag/issues/248>`_)
+* Support MCAP bags with per-message compression and avoid failing on unknown messages (`#223 <https://github.com/ros-visualization/rqt_bag/issues/223>`_) (`#226 <https://github.com/ros-visualization/rqt_bag/issues/226>`_)
+* Publish the message under the playhead when stepping or seeking while paused (`#218 <https://github.com/ros-visualization/rqt_bag/issues/218>`_) (`#220 <https://github.com/ros-visualization/rqt_bag/issues/220>`_)
+* Contributors: Alejandro Hernández Cordero, Martin Pecka, Rahul Seervi
+
 2.2.6 (2026-10-22)
 ------------------
 * Use scoped PyQt6 enums instead of removed flat aliases (backport `#213 <https://github.com/ros-visualization/rqt_bag/issues/213>`_) (`#214 <https://github.com/ros-visualization/rqt_bag/issues/214>`_)
