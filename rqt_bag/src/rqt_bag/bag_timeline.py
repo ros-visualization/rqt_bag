@@ -502,6 +502,69 @@ class BagTimeline(QGraphicsScene):
 
         return entry_bag, entry
 
+    def get_entry_timestamp(self, t: Time, topic: str | None = None) \
+            -> tuple[Rosbag2 | None, Time | None]:
+        """
+        Access a bag entry at or before the given time.
+
+        :param t: time
+        :param topic: topic name (if None, search all topics)
+        :return: tuple of (bag, stamp) corresponding to time t
+        """
+        entry_bag: Rosbag2 | None = None
+        entry_stamp: int | None = None
+        with self._message_loading(), self._bag_lock:
+            for bag in self._bags:
+                bag_stamp = bag.get_entry_timestamp(t, topic)
+                if bag_stamp is not None and (entry_stamp is None or bag_stamp > entry_stamp):
+                    entry_bag, entry_stamp = bag, bag_stamp
+
+        if entry_stamp is None:
+            return None, None
+        return entry_bag, Time(nanoseconds=entry_stamp)
+
+    def get_entry_timestamp_before(self, t: Time, topic: str | None = None) \
+            -> tuple[Rosbag2 | None, Time | None]:
+        """
+        Access a bag entry before the given time.
+
+        :param t: time
+        :param topic: topic name (if None, search all topics)
+        :return: tuple of (bag, stamp) corresponding to time t
+        """
+        entry_bag: Rosbag2 | None = None
+        entry_stamp: int | None = None
+        with self._message_loading(), self._bag_lock:
+            for bag in self._bags:
+                bag_stamp = bag.get_entry_timestamp(t - Duration(nanoseconds=1), topic)
+                if bag_stamp is not None and (entry_stamp is None or bag_stamp > entry_stamp):
+                    entry_bag, entry_stamp = bag, bag_stamp
+
+        if entry_stamp is None:
+            return None, None
+        return entry_bag, Time(nanoseconds=entry_stamp)
+
+    def get_entry_timestamp_after(self, t: Time, topic: str | None = None) \
+            -> tuple[Rosbag2 | None, Time | None]:
+        """
+        Access a bag entry after the given time.
+
+        :param t: time
+        :param topic: topic name (if None, search all topics)
+        :return: tuple of (bag, stamp) corresponding to time t
+        """
+        entry_bag: Rosbag2 | None = None
+        entry_stamp: int | None = None
+        with self._message_loading(), self._bag_lock:
+            for bag in self._bags:
+                bag_stamp = bag.get_entry_timestamp_after(t, topic)
+                if bag_stamp is not None and (entry_stamp is None or bag_stamp < entry_stamp):
+                    entry_bag, entry_stamp = bag, bag_stamp
+
+        if entry_stamp is None:
+            return None, None
+        return entry_bag, Time(nanoseconds=entry_stamp)
+
     def get_next_message_time(self):
         """
         Get the time of the next message.
@@ -511,11 +574,10 @@ class BagTimeline(QGraphicsScene):
         if self._timeline_frame.playhead is None:
             return None
 
-        _, entry = self.get_entry_after(self._timeline_frame.playhead)
-        if entry is None:
+        _, stamp = self.get_entry_timestamp_after(self._timeline_frame.playhead)
+        if stamp is None:
             return self._timeline_frame._start_stamp
-
-        return Time(nanoseconds=entry.timestamp)
+        return stamp
 
     def get_previous_message_time(self):
         """
@@ -526,11 +588,10 @@ class BagTimeline(QGraphicsScene):
         if self._timeline_frame.playhead is None:
             return None
 
-        _, entry = self.get_entry_before(self._timeline_frame.playhead)
-        if entry is None:
+        _, stamp = self.get_entry_timestamp_before(self._timeline_frame.playhead)
+        if stamp is None:
             return self._timeline_frame._end_stamp
-
-        return Time(nanoseconds=entry.timestamp)
+        return stamp
 
     def resume(self):
         if (self._player):

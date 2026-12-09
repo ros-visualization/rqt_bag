@@ -114,9 +114,17 @@ class FakeTimeline:
         entries = [e for e in self.bag.entries if e.timestamp < t.nanoseconds]
         return (self.bag, entries[-1]) if entries else (None, None)
 
+    def get_entry_timestamp_before(self, t):
+        entries = [e for e in self.bag.entries if e.timestamp < t.nanoseconds]
+        return (self.bag, Time(nanoseconds=entries[-1].timestamp)) if entries else (None, None)
+
     def get_entry_after(self, t):
         entries = [e for e in self.bag.entries if e.timestamp > t.nanoseconds]
         return (self.bag, entries[0]) if entries else (None, None)
+
+    def get_entry_timestamp_after(self, t):
+        entries = [e for e in self.bag.entries if e.timestamp > t.nanoseconds]
+        return (self.bag, Time(nanoseconds=entries[0].timestamp)) if entries else (None, None)
 
     def view_playhead(self, topic):
         """Show the Player the message under the playhead, as MessageListenerThread does."""
