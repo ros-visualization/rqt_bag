@@ -258,7 +258,7 @@ def test_the_index_cache_progress_is_reported_as_it_goes(timeline, tmp_path):
 
 def test_the_index_cache_progress_is_reported_within_one_topic(timeline, tmp_path, monkeypatch):
     """A bag of one busy topic reports its progress too, not only once it is done."""
-    monkeypatch.setattr('rqt_bag.bag_timeline.STMAPS_CONVERT_BATCH_SIZE', 25)
+    monkeypatch.setattr('rqt_bag.bag_timeline.STAMPS_CONVERT_BATCH_SIZE', 25)
     add_fake_bag(timeline, tmp_path, 'busy.bag', ['/a'],
                  stamps_per_topic={'/a': list(range(1, 201))})
 

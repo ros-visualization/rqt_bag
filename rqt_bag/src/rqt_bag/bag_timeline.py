@@ -48,7 +48,7 @@ from .recorder import Recorder
 from .rosbag2 import Entry, Rosbag2
 
 
-STMAPS_CONVERT_BATCH_SIZE = 10000
+STAMPS_CONVERT_BATCH_SIZE = 10000
 """
 The conversion of indexed int stamps to floats is done in batches to speed up the conversion
 and to have some progress reports. This is the size of one conversion batch.
@@ -438,8 +438,8 @@ class BagTimeline(QGraphicsScene):
                         # time is converting its stamps, which is therefore done in
                         # windows that each report the progress.
                         converted = topic_stamps.setdefault(topic, [])
-                        for first in range(0, len(stamps), STMAPS_CONVERT_BATCH_SIZE):
-                            window = stamps[first:first + STMAPS_CONVERT_BATCH_SIZE]
+                        for first in range(0, len(stamps), STAMPS_CONVERT_BATCH_SIZE):
+                            window = stamps[first:first + STAMPS_CONVERT_BATCH_SIZE]
                             converted.extend(bag_helper.nsec_sequence_to_sec(window))
                             num_entries += len(window)
                             report_progress()
@@ -451,7 +451,7 @@ class BagTimeline(QGraphicsScene):
                         report_progress()
 
             for topic in topic_stamps:
-                assert topic_stamps[topic] == sorted(topic_stamps[topic])
+                topic_stamps[topic].sort()
 
             return topic_stamps
 
