@@ -50,6 +50,13 @@ from .rosbag2 import Entry, Rosbag2
 from .timeline_frame import TimelineFrame
 
 
+STMAPS_CONVERT_BATCH_SIZE = 10000
+"""
+The conversion of indexed int stamps to floats is done in batches to speed up the conversion
+and to have some progress reports. This is the size of one conversion batch.
+"""
+
+
 class BagTimeline(QGraphicsScene):
     """
     BagTimeline contains bag files, and all info required to display the bag data on the screen.
@@ -417,39 +424,52 @@ class BagTimeline(QGraphicsScene):
 
                 relevant_bags.append(b)
 
+            estimated_num_entries = 0
             if progress_cb is not None:
-                progress = 0
-                num_entries = 0
-                estimated_num_entries = 0
                 for b in relevant_bags:
                     estimated_num_entries += b.estimate_num_entries_in_range(
                         start_stamp, end_stamp, topics)
+            progress = 0
+            num_entries = 0
+
+            def report_progress() -> None:
+                """
+                Report the progress of the stamps read so far.
+
+                Only the first report of each percent reaches the caller, so that
+                this can be called for every message.
+                """
+                nonlocal progress
+                if progress_cb is None or estimated_num_entries <= 0:
+                    return
+                new_progress = bag_helper.progress_percent(num_entries, estimated_num_entries)
+                if new_progress != progress:
+                    progress_cb(new_progress)
+                    progress = new_progress
 
             topic_stamps = {}
             for b in relevant_bags:
                 indexed_stamps = b.entries_timestamps_in_range(start_stamp, end_stamp, topics)
                 if indexed_stamps is not None:
                     for topic, stamps in indexed_stamps.items():
-                        converted = \
-                            [bag_helper.to_sec(Time(nanoseconds=stamp)) for stamp in stamps]
-                        topic_stamps.setdefault(topic, []).extend(converted)
-                    if progress_cb is not None:
-                        num_entries += sum(len(stamps) for stamps in indexed_stamps.values())
+                        # Reading the index itself is next to instantaneous; what takes
+                        # time is converting its stamps, which is therefore done in
+                        # windows that each report the progress.
+                        converted = topic_stamps.setdefault(topic, [])
+                        for first in range(0, len(stamps), STMAPS_CONVERT_BATCH_SIZE):
+                            window = stamps[first:first + STMAPS_CONVERT_BATCH_SIZE]
+                            converted.extend(bag_helper.nsec_sequence_to_sec(window))
+                            num_entries += len(window)
+                            report_progress()
                 else:
                     for entry in b.entries_in_range_generator(start_stamp, end_stamp, topics):
                         topic_stamps.setdefault(entry.topic, []).append(
                             bag_helper.to_sec(Time(nanoseconds=entry.timestamp)))
-                        if progress_cb is not None:
-                            num_entries += 1
-                if progress_cb is not None and estimated_num_entries > 0:
-                    new_progress = int(100.0 * (float(num_entries) / estimated_num_entries))
-                    new_progress = min(new_progress, 100)
-                    if new_progress != progress:
-                        progress_cb(new_progress)
-                        progress = new_progress
+                        num_entries += 1
+                        report_progress()
 
             for topic in topic_stamps:
-                topic_stamps[topic].sort()
+                assert topic_stamps[topic] == sorted(topic_stamps[topic])
 
             return topic_stamps
 
