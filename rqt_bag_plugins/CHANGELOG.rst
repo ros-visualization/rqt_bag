@@ -2,6 +2,25 @@
 Changelog for package rqt_bag_plugins
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* Ros wiki migration rqt bag plugins rolling (`#229 <https://github.com/ros-visualization/rqt_bag/issues/229>`_)
+  Co-authored-by: Tully Foote <tully.foote@gmail.com>
+* Remove ROS 1 leftovers (`#230 <https://github.com/ros-visualization/rqt_bag/issues/230>`_)
+* Support MCAP bags with per-message compression + do not fail on unknown messages (`#223 <https://github.com/ros-visualization/rqt_bag/issues/223>`_)
+  * Open per-message compressed bags with a decompressing reader
+  Bags recorded with --compression-mode message (e.g. mcap + zstd) store
+  the compressed payload in the storage. A plain SequentialReader returns
+  those payloads verbatim, so rqt_bag failed to deserialize any message
+  from such bags.
+  Read the compression settings from metadata.yaml before opening the bag
+  and use a SequentialCompressionReader for per-message compressed bags,
+  which decompresses messages transparently. Fall back to the plain reader
+  if the compression reader cannot be opened.
+  Assisted-by: Qwen:qwen-3.8-flash-next Jetbrains Junie
+  Co-authored-by: Alejandro Hernandez Cordero <ahcorde@gmail.com>
+* Contributors: Alejandro Hernández Cordero, Martin Pecka
+
 2.3.6 (2026-10-22)
 ------------------
 * Added missing deps in package.xml (`#217 <https://github.com/ros-visualization/rqt_bag/issues/217>`_)
