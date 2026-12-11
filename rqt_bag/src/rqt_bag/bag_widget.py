@@ -352,9 +352,6 @@ class BagWidget(QWidget):
             self.load_bag(filename)
 
     def load_bag(self, filename):
-<<<<<<< HEAD
-        qDebug("Loading '%s' ..." % filename.encode(errors='replace'))
-=======
         """
         Load a bag file.
 
@@ -362,25 +359,11 @@ class BagWidget(QWidget):
         _bag_opened() once the bag has been read.
         """
         qDebug(f"Loading '{filename.encode(errors='replace')}' ...")
->>>>>>> 5effc07 (Make the progressbar actually work when bags are loading (#235))
 
         # QProgressBar can EITHER: show text or show a bouncing loading bar,
         #  but apparently the text is hidden when the bounding loading bar is
         #  shown
         # self.progress_bar.setRange(0, 0)
-<<<<<<< HEAD
-        self.set_status_text.emit("Loading '%s' ..." % os.path.split(filename)[0])
-        # progress_format = self.progress_bar.format()
-        # progress_text_visible = self.progress_bar.isTextVisible()
-        # self.progress_bar.setFormat("Loading %s" % filename)
-        # self.progress_bar.setTextVisible(True)
-
-        try:
-            bag = Rosbag2(filename)
-        except Exception as e:
-            qWarning("Loading '%s' failed due to: %s" % (filename.encode(errors='replace'), e))
-            self.set_status_text.emit("Loading '%s' failed due to: %s" % (filename, e))
-=======
         self.set_status_text.emit(f"Loading '{os.path.split(filename)[0]}' ...")
         self._bag_loader.load(filename)
 
@@ -391,7 +374,6 @@ class BagWidget(QWidget):
         if bag is None:
             qWarning(f"Loading '{filename.encode(errors='replace')}' failed due to: {error}")
             self.set_status_text.emit("Loading '%s' failed due to: %s" % (filename, error))
->>>>>>> 5effc07 (Make the progressbar actually work when bags are loading (#235))
             return
 
         qDebug('Loading bag from metadata file "{}" Succeeded'.format(filename))
@@ -478,12 +460,6 @@ class BagWidget(QWidget):
         self._update_status_bar()
 
     def _update_status_bar(self):
-<<<<<<< HEAD
-        if (self._timeline._timeline_frame.playhead is None or \
-                self._timeline._timeline_frame.start_stamp is None):
-            return
-=======
->>>>>>> 5effc07 (Make the progressbar actually work when bags are loading (#235))
         # TODO Figure out why this function is causing a "RuntimeError: wrapped
         # C/C++ object of %S has been deleted" on close if the playhead is moving
         try:

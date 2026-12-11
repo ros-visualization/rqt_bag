@@ -26,12 +26,8 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-<<<<<<< HEAD
-import rosbag2_py
-=======
 from contextlib import contextmanager
-import threading
->>>>>>> 5effc07 (Make the progressbar actually work when bags are loading (#235))
+import rosbag2_py
 import time
 import threading
 from typing import Callable, Iterable, Iterator, Optional, Tuple, Union

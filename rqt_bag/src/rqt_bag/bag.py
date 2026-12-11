@@ -27,11 +27,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import os
-<<<<<<< HEAD
 import argparse
-import threading
-=======
->>>>>>> 5effc07 (Make the progressbar actually work when bags are loading (#235))
 
 from qt_gui.plugin import Plugin
 
