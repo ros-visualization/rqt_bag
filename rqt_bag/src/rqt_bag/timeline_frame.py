@@ -1373,7 +1373,7 @@ class TimelineFrame(QGraphicsItem):
                         clicked_y >= self._history_top and clicked_y <= self._history_bottom:
                     # Left and clicked within timeline: change playhead
                     if x_stamp <= 0.0:
-                        self.playhead = Time(0, 1)
+                        self.playhead = Time(nanoseconds=1)
                     else:
                         self.playhead = Time(seconds=x_stamp)
                     self.scene().update()
