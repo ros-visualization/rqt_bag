@@ -35,6 +35,7 @@ import threading
 import time
 
 from rclpy.clock import Clock, ClockType
+from rclpy.event_handler import SubscriptionEventCallbacks
 from rclpy.serialization import serialize_message
 from rclpy.topic_or_service_is_hidden import topic_or_service_is_hidden
 
@@ -276,8 +277,14 @@ class _SubscriberHelper(object):
         if qos_profiles:
             # Select one of them to use for the subscription
             self.qos_profile = gen_subscriber_qos_profile(qos_profiles)
+            # Ask rclpy to not attach its default incompatible QoS / incompatible type
+            # event handlers to this subscription. When these are attached, rcl and rclpy
+            # internals lead to busy-waits hogging the CPU.
+            # The recorder neither reads nor logs these events, and it mirrors the
+            # publishers' QoS (see gen_subscriber_qos_profile()), so nothing is lost.
             self.subscriber = node.create_subscription(
-                get_message(msg_type_name), topic, self.callback, self.qos_profile)
+                get_message(msg_type_name), topic, self.callback, self.qos_profile,
+                event_callbacks=SubscriptionEventCallbacks(use_default_callbacks=False))
 
     def callback(self, msg):
         self.recorder._record(self.topic, msg, self.msg_type_name)
