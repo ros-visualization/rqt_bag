@@ -2,8 +2,8 @@
 Changelog for package rqt_bag_plugins
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Forthcoming
------------
+2.3.7 (2026-12-11)
+------------------
 * Ros wiki migration rqt bag plugins rolling (`#229 <https://github.com/ros-visualization/rqt_bag/issues/229>`_)
   Co-authored-by: Tully Foote <tully.foote@gmail.com>
 * Remove ROS 1 leftovers (`#230 <https://github.com/ros-visualization/rqt_bag/issues/230>`_)

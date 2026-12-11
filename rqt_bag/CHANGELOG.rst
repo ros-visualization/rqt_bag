@@ -2,8 +2,8 @@
 Changelog for package rqt_bag
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Forthcoming
------------
+2.3.7 (2026-12-11)
+------------------
 * Fix division by zero indexing bags of zero duration (`#245 <https://github.com/ros-visualization/rqt_bag/issues/245>`_)
   The progress estimation divided by the duration of the bag, which is 0 for a bag with a single message. The indexing thread died, and the message was never drawn in the timeline. The same happened for a time range estimated to hold no entries.
   Co-authored-by: Claude Fable 5.2 <noreply@anthropic.com>
