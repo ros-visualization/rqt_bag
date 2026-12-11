@@ -98,12 +98,21 @@ class Rosbag2:
         """Get the size of the rosbag."""
         return self.metadata.bag_size
 
+    def _has_no_messages(self):
+        # The starting time of a recorded bag without messages is not a valid timestamp.
+        # A bag being recorded starts when the recording does, also before its first message.
+        return self.reader is not None and self.metadata.message_count == 0
+
     def get_earliest_timestamp(self):
-        """Get the timestamp of the earliest message in the bag."""
+        """Get the timestamp of the earliest message in the bag, or None if it has none."""
+        if self._has_no_messages():
+            return None
         return self.metadata.starting_time
 
     def get_latest_timestamp(self):
-        """Get the timestamp of the most recent message in the bag."""
+        """Get the timestamp of the most recent message in the bag, or None if it has none."""
+        if self._has_no_messages():
+            return None
         return self.metadata.starting_time + self.metadata.duration
 
     def set_latest_timestamp(self, t):
