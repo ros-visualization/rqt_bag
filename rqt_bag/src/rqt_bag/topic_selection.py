@@ -35,11 +35,14 @@ from .node_selection import NodeSelection
 class TopicSelection(QWidget):
 
     recordSettingsSelected = Signal(bool, list)
+    export_topics_selected = Signal(list)
 
-    def __init__(self, node):
+    def __init__(self, node, *, export_topics=None):
         super().__init__()
         self._node = node
-        self.setWindowTitle('Select the topics you want to record')
+        self._export = export_topics is not None
+        self.setWindowTitle(
+            'Select topics to export' if self._export else 'Select the topics you want to record')
         self.resize(500, 700)
 
         self.topic_list = []
@@ -48,7 +51,7 @@ class TopicSelection(QWidget):
 
         self.area = QScrollArea(self)
         self.main_widget = QWidget(self.area)
-        self.ok_button = QPushButton('Record', self)
+        self.ok_button = QPushButton('Export' if self._export else 'Record', self)
         self.ok_button.clicked.connect(self.onButtonClicked)
         self.ok_button.setEnabled(False)
 
@@ -59,15 +62,16 @@ class TopicSelection(QWidget):
         self.main_vlayout.addWidget(self.area)
         self.main_vlayout.addWidget(self.ok_button)
         self.main_vlayout.addWidget(self.from_nodes_button)
+        self.from_nodes_button.setVisible(not self._export)
         self.setLayout(self.main_vlayout)
 
         self.selection_vlayout = QVBoxLayout()
         self.item_all = QCheckBox('All', self)
         self.item_all.stateChanged.connect(self.updateList)
         self.selection_vlayout.addWidget(self.item_all)
-        topic_data_list = self._node.get_topic_names_and_types()
-        topic_data_list.sort()
-        for topic, datatype in topic_data_list:
+        topics = export_topics if self._export else (
+            name for name, _ in self._node.get_topic_names_and_types())
+        for topic in sorted(topics):
             self.addCheckBox(topic)
 
         self.main_widget.setLayout(self.selection_vlayout)
@@ -116,8 +120,11 @@ class TopicSelection(QWidget):
 
     def onButtonClicked(self):
         self.close()
-        self.recordSettingsSelected.emit(
-            self.item_all.checkState() == Qt.CheckState.Checked, self.selected_topics)
+        if self._export:
+            self.export_topics_selected.emit(self.selected_topics)
+        else:
+            self.recordSettingsSelected.emit(
+                self.item_all.checkState() == Qt.CheckState.Checked, self.selected_topics)
 
     def onFromNodesButtonClicked(self):
         self.node_selection = NodeSelection(self, self._node)
