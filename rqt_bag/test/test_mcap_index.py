@@ -40,7 +40,7 @@ from rclpy.time import Time
 import rosbag2_py
 
 from rqt_bag.bag_index import BagNotSupported, IndexStats
-from rqt_bag.mcap_index import _McapFile, McapIndex
+from rqt_bag.mcap_index import _McapFile, McapIndex, McapIndexError
 from rqt_bag.rosbag2 import Rosbag2
 from rqt_bag.sqlite_index import SQLiteIndex
 from std_msgs.msg import String
@@ -217,6 +217,34 @@ def test_summary_is_read_in_blocks(plain_bag, block_size, monkeypatch):
             parsed.close()
 
     assert parse(block_size) == parse(1 << 30)
+
+
+def test_index_without_os_pread(plain_bag, monkeypatch):
+    """
+    The index is built and the file read also where os.pread() is missing.
+
+    Windows does not have os.pread(): the file is then sought and read under a
+    lock, so that one reader cannot move the position another one has just sought
+    to. The bytes it hands out have to be the ones os.pread() hands out, and a
+    read the file cannot fill still has to be refused.
+    """
+    monkeypatch.setattr('rqt_bag.mcap_index._PREAD', None)
+    index, _ = mcap_index(plain_bag)
+    for topic, expected_entries in expected_messages().items():
+        assert list(index.timestamps(topic)) == [ts for ts, _ in expected_entries]
+        for expected_ts, expected_data in expected_entries:
+            assert index.message_at(topic, expected_ts) == expected_data
+
+    file = _McapFile(next(Path(plain_bag).glob('*.mcap')))
+    try:
+        for offset, size in ((0, 9), (file.file_size // 2, 64), (file.file_size - 9, 9)):
+            read = file._read_at(offset, size)
+            if hasattr(os, 'pread'):
+                assert read == os.pread(file.fd, size, offset)
+        with pytest.raises(McapIndexError):
+            file._read_at(file.file_size - 4, 8)
+    finally:
+        file.close()
 
 
 def test_index_without_numpy(plain_bag, monkeypatch):
