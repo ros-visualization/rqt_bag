@@ -1112,10 +1112,16 @@ class TimelineFrame(QGraphicsItem):
         self.scene().update()
 
     def translate_timeline_left(self):
-        self.translate_timeline((self._stamp_right - self._stamp_left) * -0.05)
+        self._translate_timeline_by_fraction(-0.05)
 
     def translate_timeline_right(self):
-        self.translate_timeline((self._stamp_right - self._stamp_left) * 0.05)
+        self._translate_timeline_by_fraction(0.05)
+
+    def _translate_timeline_by_fraction(self, fraction):
+        # The timeline has no view to move until a bag is loaded
+        if self._stamp_left is None or self._stamp_right is None:
+            return
+        self.translate_timeline((self._stamp_right - self._stamp_left) * fraction)
 
     # Zoom functions
     def reset_zoom(self):
