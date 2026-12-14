@@ -399,6 +399,10 @@ def test_a_bag_left_in_wal_mode_is_indexed(plain_bag, wal_bag):
     assert _bag_files(wal_bag) == before
 
 
+@pytest.mark.skipif(
+    os.name == 'nt',
+    reason='needs folder permissions Windows does not have: chmod() there only sets the '
+           'read-only flag, which does not stop SQLite from creating the shared memory file')
 def test_a_bag_that_cannot_read_its_log_is_declined(wal_bag, tmp_path):
     """
     A bag whose write-ahead log cannot be read is declined with a reason.
@@ -409,6 +413,12 @@ def test_a_bag_that_cannot_read_its_log_is_declined(wal_bag, tmp_path):
     memory file next to it, which is deleted here and cannot be created again.
     A bag of another folder is used, because a bag this process has open shares
     its log with the connections of the process.
+
+    The folder of the copy is made unwritable to keep that file from being
+    created, which only POSIX permissions do: on Windows the read-only flag of a
+    folder does not stop files from being created in it, and making the file
+    unreadable instead is not enough either, because SQLite then reads the bag
+    through whatever the old shared memory file says, or without the log.
     """
     locked_dir = tmp_path / 'locked'
     shutil.copytree(wal_bag, locked_dir)

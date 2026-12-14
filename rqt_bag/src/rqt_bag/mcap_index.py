@@ -122,6 +122,13 @@ _UNPACK_U32: UnpackFromIntType = struct.Struct('<I').unpack_from
 _UNPACK_U64: UnpackFromIntType = struct.Struct('<Q').unpack_from
 _PACK_I64: Callable[[int], bytes] = struct.Struct('<q').pack
 
+# The threads that read messages share the descriptor of every file (see
+# rqt_bag.bag_index.BagIndex), and reading at an offset, without moving the file
+# position, is what keeps them from reading at the position another one sought to.
+# os.pread() does that and is POSIX-only, so it is looked up once here and
+# emulated where it is missing, see :meth:`_McapFile._pread`.
+_PREAD = getattr(os, 'pread', None)
+
 
 def _UNPACK_STRING(data: bytes, offset: int = 0, max_len: int | None = None) -> tuple[str, int]:
     length = _UNPACK_U32(data, offset)[0]
@@ -155,6 +162,7 @@ class _McapFile(ArrayBackedIndexFile):
         self._chunk_cache: dict[int, bytes] = {}
         self._chunk_cache_order: list[int] = []
         self._chunk_cache_lock = threading.Lock()
+        self._read_lock = threading.Lock()
         self._bytes_read: int = 0
         self._num_read_ops: int = 0
         self._bytes_read_reported: int = 0
@@ -198,8 +206,29 @@ class _McapFile(ArrayBackedIndexFile):
             self._chunk_cache.clear()
             del self._chunk_cache_order[:]
 
+    def _pread(self, offset: int, size: int) -> bytes:
+        """
+        Read ``size`` bytes at ``offset`` without moving the position of the file.
+
+        :return: the bytes read, fewer than asked for only at the end of the file
+        """
+        if _PREAD is not None:
+            return _PREAD(self.fd, size, offset)
+        # Without os.pread() the seek and the read are only one operation as long
+        # as no other thread seeks in here, and a read may come back short even
+        # though the file has the rest of what was asked for left.
+        with self._read_lock:
+            os.lseek(self.fd, offset, os.SEEK_SET)
+            data = bytearray()
+            while len(data) < size:
+                chunk = os.read(self.fd, size - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            return bytes(data)
+
     def _read_at(self, offset: int, size: int) -> bytes:
-        data = os.pread(self.fd, size, offset)
+        data = self._pread(offset, size)
         self._bytes_read += len(data)
         self._num_read_ops += 1
         if len(data) != size:
