@@ -157,7 +157,11 @@ class _McapFile(ArrayBackedIndexFile):
 
     def __init__(self, path: Path):
         self.path: Path = path
-        self.fd: int = os.open(path, os.O_RDONLY)
+        flags = os.O_RDONLY
+        # Windows need O_BINARY, too
+        if hasattr(os, 'O_BINARY'):
+            flags |= os.O_BINARY
+        self.fd: int = os.open(path, flags)
         self.file_size: int = os.fstat(self.fd).st_size
         self._chunk_cache: dict[int, bytes] = {}
         self._chunk_cache_order: list[int] = []
