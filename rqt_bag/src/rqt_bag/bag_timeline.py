@@ -50,6 +50,13 @@ from .rosbag2 import Entry, Rosbag2
 from .timeline_frame import TimelineFrame
 
 
+STAMPS_CONVERT_BATCH_SIZE = 10000
+"""
+The conversion of indexed int stamps to floats is done in batches to speed up the conversion
+and to have some progress reports. This is the size of one conversion batch.
+"""
+
+
 class BagTimeline(QGraphicsScene):
     """
     BagTimeline contains bag files, and all info required to display the bag data on the screen.
@@ -388,6 +395,84 @@ class BagTimeline(QGraphicsScene):
 
         return
 
+    def get_entries_timestamps(self, topics: Iterable[str],
+                               start_stamp: Time, end_stamp: Time,
+                               progress_cb: Callable[[int], None] | None = None) \
+            -> dict[str, list[float]]:
+        """
+        Get the message timestamps in a given range for each topic.
+
+        Bags are queried through their message index when available, which reads
+        no message payload at all.  The returned stamps are sorted per topic.
+
+        :param topics: list of topics to query
+        :param start_stamp: stamp to start at
+        :param end_stamp: stamp to end at
+        :param progress_cb: callback function to report progress, called once per each percent.
+        :returns: map of topics to sorted lists of stamps in seconds
+        """
+        with self._bag_lock:
+            relevant_bags = []
+            for b in self._bags:
+                bag_start_time = b.get_earliest_timestamp()
+                if bag_start_time is not None and bag_start_time > end_stamp:
+                    continue
+
+                bag_end_time = b.get_latest_timestamp()
+                if bag_end_time is not None and bag_end_time < start_stamp:
+                    continue
+
+                relevant_bags.append(b)
+
+            estimated_num_entries = 0
+            if progress_cb is not None:
+                for b in relevant_bags:
+                    estimated_num_entries += b.estimate_num_entries_in_range(
+                        start_stamp, end_stamp, topics)
+            progress = 0
+            num_entries = 0
+
+            def report_progress() -> None:
+                """
+                Report the progress of the stamps read so far.
+
+                Only the first report of each percent reaches the caller, so that
+                this can be called for every message.
+                """
+                nonlocal progress
+                if progress_cb is None or estimated_num_entries <= 0:
+                    return
+                new_progress = bag_helper.progress_percent(num_entries, estimated_num_entries)
+                if new_progress != progress:
+                    progress_cb(new_progress)
+                    progress = new_progress
+
+            topic_stamps = {}
+            for b in relevant_bags:
+                indexed_stamps = b.entries_timestamps_in_range(start_stamp, end_stamp, topics)
+                if indexed_stamps is not None:
+                    for topic, stamps in indexed_stamps.items():
+                        # Reading the index itself is next to instantaneous; what takes
+                        # time is converting its stamps, which is therefore done in
+                        # windows that each report the progress.
+                        converted = topic_stamps.setdefault(topic, [])
+                        for first in range(0, len(stamps), STAMPS_CONVERT_BATCH_SIZE):
+                            window = stamps[first:first + STAMPS_CONVERT_BATCH_SIZE]
+                            converted.extend(bag_helper.nsec_sequence_to_sec(window))
+                            num_entries += len(window)
+                            report_progress()
+                else:
+                    for entry in b.entries_in_range_generator(start_stamp, end_stamp, topics):
+                        topic_stamps.setdefault(entry.topic, []).append(
+                            bag_helper.to_sec(Time(nanoseconds=entry.timestamp)))
+                        num_entries += 1
+                        report_progress()
+
+            for topic in topic_stamps:
+                topic_stamps[topic].sort()
+
+            return topic_stamps
+
     def get_entry(self, t, topic):
         """
         Access a bag entry.
@@ -437,6 +522,69 @@ class BagTimeline(QGraphicsScene):
 
         return entry_bag, entry
 
+    def get_entry_timestamp(self, t: Time, topic: str | None = None) \
+            -> tuple[Rosbag2 | None, Time | None]:
+        """
+        Access a bag entry at or before the given time.
+
+        :param t: time
+        :param topic: topic name (if None, search all topics)
+        :return: tuple of (bag, stamp) corresponding to time t
+        """
+        entry_bag: Rosbag2 | None = None
+        entry_stamp: int | None = None
+        with self._message_loading(), self._bag_lock:
+            for bag in self._bags:
+                bag_stamp = bag.get_entry_timestamp(t, topic)
+                if bag_stamp is not None and (entry_stamp is None or bag_stamp > entry_stamp):
+                    entry_bag, entry_stamp = bag, bag_stamp
+
+        if entry_stamp is None:
+            return None, None
+        return entry_bag, Time(nanoseconds=entry_stamp)
+
+    def get_entry_timestamp_before(self, t: Time, topic: str | None = None) \
+            -> tuple[Rosbag2 | None, Time | None]:
+        """
+        Access a bag entry before the given time.
+
+        :param t: time
+        :param topic: topic name (if None, search all topics)
+        :return: tuple of (bag, stamp) corresponding to time t
+        """
+        entry_bag: Rosbag2 | None = None
+        entry_stamp: int | None = None
+        with self._message_loading(), self._bag_lock:
+            for bag in self._bags:
+                bag_stamp = bag.get_entry_timestamp(t - Duration(nanoseconds=1), topic)
+                if bag_stamp is not None and (entry_stamp is None or bag_stamp > entry_stamp):
+                    entry_bag, entry_stamp = bag, bag_stamp
+
+        if entry_stamp is None:
+            return None, None
+        return entry_bag, Time(nanoseconds=entry_stamp)
+
+    def get_entry_timestamp_after(self, t: Time, topic: str | None = None) \
+            -> tuple[Rosbag2 | None, Time | None]:
+        """
+        Access a bag entry after the given time.
+
+        :param t: time
+        :param topic: topic name (if None, search all topics)
+        :return: tuple of (bag, stamp) corresponding to time t
+        """
+        entry_bag: Rosbag2 | None = None
+        entry_stamp: int | None = None
+        with self._message_loading(), self._bag_lock:
+            for bag in self._bags:
+                bag_stamp = bag.get_entry_timestamp_after(t, topic)
+                if bag_stamp is not None and (entry_stamp is None or bag_stamp < entry_stamp):
+                    entry_bag, entry_stamp = bag, bag_stamp
+
+        if entry_stamp is None:
+            return None, None
+        return entry_bag, Time(nanoseconds=entry_stamp)
+
     def get_next_message_time(self):
         """
         Get the time of the next message.
@@ -446,11 +594,10 @@ class BagTimeline(QGraphicsScene):
         if self._timeline_frame.playhead is None:
             return None
 
-        _, entry = self.get_entry_after(self._timeline_frame.playhead)
-        if entry is None:
+        _, stamp = self.get_entry_timestamp_after(self._timeline_frame.playhead)
+        if stamp is None:
             return self._timeline_frame._start_stamp
-
-        return Time(nanoseconds=entry.timestamp)
+        return stamp
 
     def get_previous_message_time(self):
         """
@@ -461,11 +608,10 @@ class BagTimeline(QGraphicsScene):
         if self._timeline_frame.playhead is None:
             return None
 
-        _, entry = self.get_entry_before(self._timeline_frame.playhead)
-        if entry is None:
+        _, stamp = self.get_entry_timestamp_before(self._timeline_frame.playhead)
+        if stamp is None:
             return self._timeline_frame._end_stamp
-
-        return Time(nanoseconds=entry.timestamp)
+        return stamp
 
     def resume(self):
         if (self._player):

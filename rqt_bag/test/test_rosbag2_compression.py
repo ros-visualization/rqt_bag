@@ -73,7 +73,9 @@ def test_compressed_bag_metadata(message_compressed_bag):
 
 
 def test_get_entry_from_compressed_bag(message_compressed_bag):
-    bag = Rosbag2(message_compressed_bag)
+    # no index plugin: this is about the reader decompressing the payloads, the
+    # same bags read through an index are covered by the index tests
+    bag = Rosbag2(message_compressed_bag, index_plugin_classes=[])
     mid = Time(nanoseconds=BASE_TIME_NS + NUM_MESSAGES // 2 * 1_000_000_000)
     entry = bag.get_entry(mid, TOPIC)
     assert entry is not None

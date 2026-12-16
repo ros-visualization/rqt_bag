@@ -78,8 +78,8 @@ class MessageLoaderThread(threading.Thread):
             if playhead is None:
                 bag, playhead_position = None, None
             else:
-                bag, entry = self.timeline.get_entry(playhead, self.topic)
-                playhead_position = entry.timestamp if entry is not None else None
+                bag, stamp = self.timeline.get_entry_timestamp(playhead, self.topic)
+                playhead_position = stamp.nanoseconds if stamp is not None else None
 
             if self.bag_playhead_position == (bag, playhead_position):
                 continue
