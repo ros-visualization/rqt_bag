@@ -106,22 +106,26 @@ class Recorder(object):
     def _create_initial_rosbag(self, filename, topics):
         # Create any active topics in the database. Could potentially have multiple types
         # associated with this topic name, but just use the first
-        topic_type_map = {}
+        bag = Rosbag2(filename, recording=True, topics={})
         for topic, msg_type_names in self.get_topic_names_and_types():
             if topic in topics:
-                offered_qos_profiles = ''
-                qos_profiles = get_qos_profiles_for_topic(self._node, topic)
-                if qos_profiles:
-                    offered_qos_profiles = qos_profiles_to_yaml(qos_profiles)
-                vector_qos = to_rclcpp_qos_vector(offered_qos_profiles, 9)
-                topic_metadata = rosbag2_py.TopicMetadata(
-                    id=0, name=topic, type=msg_type_names[0],
-                    serialization_format=self._serialization_format,
-                    offered_qos_profiles=vector_qos)
-                self.rosbag_writer.create_topic(topic_metadata)
-                topic_type_map[topic] = topic_metadata
+                bag.topic_metadata_map[topic] = self._create_topic(topic, msg_type_names[0])
 
-        return Rosbag2(filename, recording=True, topics=topic_type_map)
+        return bag
+
+    def _create_topic(self, topic, msg_type_name):
+        """Create a topic in the bag, which has to be done before writing messages on it."""
+        offered_qos_profiles = ''
+        qos_profiles = get_qos_profiles_for_topic(self._node, topic)
+        if qos_profiles:
+            offered_qos_profiles = qos_profiles_to_yaml(qos_profiles)
+        vector_qos = to_rclcpp_qos_vector(offered_qos_profiles, 9)
+        topic_metadata = rosbag2_py.TopicMetadata(
+            id=0, name=topic, type=msg_type_name,
+            serialization_format=self._serialization_format,
+            offered_qos_profiles=vector_qos)
+        self.rosbag_writer.create_topic(topic_metadata)
+        return topic_metadata
 
     def add_listener(self, listener):
         """
@@ -183,6 +187,12 @@ class Recorder(object):
                                 not self._should_subscribe_to(topic):
                             continue
                         try:
+                            # Topics that showed up after the recording started are not
+                            # in the bag yet, and writing on them would fail.
+                            with self._bag_lock:
+                                if self._bag.get_topic_metadata(topic) is None:
+                                    self._bag.topic_metadata_map[topic] = \
+                                        self._create_topic(topic, msg_type_name)
                             self._message_count[topic] = 0
                             self._subscriber_helpers[topic] = _SubscriberHelper(
                                 self._node, self, topic, msg_type_name)
@@ -191,9 +201,11 @@ class Recorder(object):
                                   file=sys.stderr)
                             self._failed_topics.add(topic)
 
-                # Wait a while
-                self._stop_condition.acquire()
-                self._stop_condition.wait(self._master_check_interval)
+                # Wait a while, unless stop() was called in the meantime. The lock must be
+                # released afterwards, or a later stop() would block forever.
+                with self._stop_condition:
+                    if not self._stop_flag:
+                        self._stop_condition.wait(self._master_check_interval)
 
         except Exception as ex:
             print(f'Error recording to bag: {str(ex)}', file=sys.stderr)
@@ -219,12 +231,11 @@ class Recorder(object):
         return False
 
     def _unsubscribe(self, topic):
-        try:
-            self._node.destroy_subscription(self, self._subscriber_helpers[topic].subscriber)
-        except Exception:
-            return
-
-        del self._subscriber_helpers[topic]
+        helper = self._subscriber_helpers.pop(topic, None)
+        # The helper has no subscriber when the topic had no publishers
+        subscriber = getattr(helper, 'subscriber', None)
+        if subscriber is not None:
+            self._node.destroy_subscription(subscriber)
 
     def _record(self, topic, msg, msg_type_name):
         if self._paused:

@@ -28,23 +28,48 @@
 
 """Helper functions for bag files and timestamps."""
 
-from decimal import Decimal
 from math import asin, atan2
-from typing import Tuple
+from typing import Iterable, Sequence, Tuple
+
+from rclpy.constants import S_TO_NS
+from rclpy.duration import Duration
+from rclpy.time import Time
 
 
-def to_sec(t):
+def to_sec(t: Time | Duration) -> float:
     """
     Convert an rclpy.time.Time or rclpy.duration.Duration to a float representing seconds.
 
-    @param t:
-    @type  t: rclpy.time.Time or rclpy.duration.Duration:
-    @return: result
-    @rtype:  float
+    @param t: The Time or Duration to convert
+    @return: the closest float that represents the time in seconds
     """
-    # 1e-9 is not exactly 1e-9 if using floating point, so doing this math with floats is imprecise
-    result = Decimal(t.nanoseconds) * Decimal('1e-9')
-    return float(result)
+    # According to PEP 238, this kind of int/int true division does not lose precision
+    # Also, in Python 3, int / int results in a float
+    return t.nanoseconds / S_TO_NS
+
+
+def nsec_to_sec(t: int) -> float:
+    """
+    Convert nanoseconds to a float representing seconds.
+
+    @param t: The nanoseconds to convert
+    @return: the closest float that represents the time in seconds
+    """
+    # According to PEP 238, this kind of int/int true division does not lose precision
+    # Also, in Python 3, int / int results in a float
+    return t / S_TO_NS
+
+
+def nsec_sequence_to_sec(ts: Iterable[int]) -> Sequence[float]:
+    """
+    Convert nanoseconds to a float representing seconds.
+
+    @param ts: A sequence of nanoseconds to convert
+    @return: list of the closest floats that represent the times in seconds
+    """
+    # According to PEP 238, this kind of int/int true division does not lose precision
+    # Also, in Python 3, int / int results in a float
+    return [t / S_TO_NS for t in ts]
 
 
 def progress_percent(num_entries: int, estimated_num_entries: int) -> int:

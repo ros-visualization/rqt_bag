@@ -124,9 +124,17 @@ class FakeTimeline:
         entries = [e for e in self.bag.entries if e.timestamp < t.nanoseconds]
         return (self.bag, entries[-1]) if entries else (None, None)
 
+    def get_entry_timestamp_before(self, t):
+        entries = [e for e in self.bag.entries if e.timestamp < t.nanoseconds]
+        return (self.bag, Time(nanoseconds=entries[-1].timestamp)) if entries else (None, None)
+
     def get_entry_after(self, t):
         entries = [e for e in self.bag.entries if e.timestamp > t.nanoseconds]
         return (self.bag, entries[0]) if entries else (None, None)
+
+    def get_entry_timestamp_after(self, t):
+        entries = [e for e in self.bag.entries if e.timestamp > t.nanoseconds]
+        return (self.bag, Time(nanoseconds=entries[0].timestamp)) if entries else (None, None)
 
     def view_playhead(self, topic):
         """Show the Player the message under the playhead, as MessageListenerThread does."""
@@ -237,4 +245,15 @@ def test_step_forward_from_the_end_wraps_without_publishing(make_player):
     published = make_player(timeline, ['/a'])
     timeline.navigate_next()
     assert timeline._timeline_frame.playhead == Time(nanoseconds=1)
+    assert published == []
+
+
+def test_step_without_playhead_does_nothing(make_player):
+    # The playhead is not set when the loaded bags have no messages.
+    timeline = FakeTimeline(FakeBag([entry('/a', 1)]), playhead=1)
+    timeline._timeline_frame.playhead = None
+    published = make_player(timeline, ['/a'])
+    timeline.navigate_next()
+    timeline.navigate_previous()
+    assert timeline._timeline_frame.playhead is None
     assert published == []
