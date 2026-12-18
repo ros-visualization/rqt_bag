@@ -31,6 +31,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # SPDX-FileCopyrightText: Open Robotics
 
+from array import array
 import gc
 import os
 import threading
@@ -43,22 +44,35 @@ from rclpy.time import Time
 
 import rosbag2_py
 
+from rqt_bag import bag_helper
 from rqt_bag.bag_timeline import BagTimeline
 from rqt_bag.bag_widget import BagWidget
+from rqt_bag.rosbag2 import Entry
 
 from std_msgs.msg import String
 
 TOPIC = '/chatter'
 DATATYPE = 'std_msgs/msg/String'
 BASE_TIME_NS = 1_700_000_000_000_000_000  # 2023-11-14T22:13:20Z
+START_STAMP = Time(nanoseconds=BASE_TIME_NS)
+END_STAMP = Time(nanoseconds=BASE_TIME_NS + 1)
 
 
 class FakeBag:
-    """A minimal bag for driving BagTimeline without a bag on disk."""
+    """
+    A minimal bag for driving BagTimeline without a bag on disk.
 
-    def __init__(self, topics_by_type, bag_path):
+    :param stamps_per_topic: timestamps of the messages of the bag, in nanoseconds,
+        which is what a bag with a message index answers with. Without it the bag
+        has no index and its timestamps can only be read from its entries.
+    :param entries: the entries of a bag without a message index.
+    """
+
+    def __init__(self, topics_by_type, bag_path, stamps_per_topic=None, entries=()):
         self._topics_by_type = topics_by_type
         self.bag_path = bag_path
+        self._stamps_per_topic = stamps_per_topic
+        self._entries = list(entries)
 
     def get_topics(self):
         return [topic for topics in self._topics_by_type.values() for topic in topics]
@@ -81,9 +95,19 @@ class FakeBag:
     def get_latest_timestamp(self):
         return Time(nanoseconds=BASE_TIME_NS + 1)
 
+    def estimate_num_entries_in_range(self, t_start, t_end, topic=None):
+        if self._stamps_per_topic is not None:
+            return sum(len(stamps) for stamps in self._stamps_per_topic.values())
+        return len(self._entries)
+
+    def entries_timestamps_in_range(self, start_stamp, end_stamp, topics=None):
+        if self._stamps_per_topic is None:
+            return None
+        return {topic: array('q', stamps) for topic, stamps in self._stamps_per_topic.items()}
+
     def entries_in_range_generator(self, start_stamp, end_stamp, topics):
         # The index cache thread indexes this bag right after add_bag.
-        return iter([])
+        return iter(self._entries)
 
     def get_entry(self, timestamp, topic=None):
         return None
@@ -197,6 +221,65 @@ def test_status_text_overrides_indexing_progress(bag_widget):
     assert bag_widget.progress_bar.format() == "Loading '/some/bag' ..."
     assert bag_widget.progress_bar.value() == 50
     bag_widget._set_status_text('')
+
+
+def add_fake_bag(timeline, tmp_path, name, topics, **kwargs):
+    """Add a bag of its own (empty) file to the timeline."""
+    bag_path = tmp_path / name
+    bag_path.write_bytes(b'x' * 16)
+    bag = FakeBag({DATATYPE: topics}, str(bag_path), **kwargs)
+    timeline.add_bag(bag)
+    return bag
+
+
+def test_the_index_cache_progress_is_reported_as_it_goes(timeline, tmp_path):
+    # The status bar that tells that the timeline is being filled needs more than
+    # one report to be able to show anything: a bag with a message index answers
+    # with all of its timestamps at once, so it is their conversion into seconds
+    # that the user waits for, and that has to be reported.
+    stamps_per_topic = {'/a': list(range(1, 21)), '/b': list(range(1, 31))}
+    add_fake_bag(timeline, tmp_path, 'indexed.bag', ['/a', '/b'],
+                 stamps_per_topic=stamps_per_topic)
+
+    reported = []
+    converted = timeline.get_entries_timestamps(['/a', '/b'], START_STAMP, END_STAMP,
+                                                reported.append)
+
+    assert {topic: len(stamps) for topic, stamps in converted.items()} == {'/a': 20, '/b': 30}
+    assert reported == sorted(reported), 'the progress went backwards'
+    assert reported[0] < 100, 'the progress bar has nothing to show until the very end'
+    assert reported[-1] == 100
+    # one report per topic, so that the bar advances instead of jumping to the end
+    assert len(set(reported)) == len(stamps_per_topic)
+
+    # and the same query without a callback answers the same
+    assert timeline.get_entries_timestamps(['/a', '/b'], START_STAMP, END_STAMP) == converted
+
+
+def test_the_index_cache_progress_is_reported_within_one_topic(timeline, tmp_path, monkeypatch):
+    """A bag of one busy topic reports its progress too, not only once it is done."""
+    monkeypatch.setattr('rqt_bag.bag_timeline.STAMPS_CONVERT_BATCH_SIZE', 25)
+    add_fake_bag(timeline, tmp_path, 'busy.bag', ['/a'],
+                 stamps_per_topic={'/a': list(range(1, 201))})
+
+    reported = []
+    converted = timeline.get_entries_timestamps(['/a'], START_STAMP, END_STAMP, reported.append)
+
+    assert converted['/a'] == [bag_helper.to_sec(Time(nanoseconds=stamp))
+                               for stamp in range(1, 201)], 'stamps were lost or reordered'
+    assert reported == [12, 25, 37, 50, 62, 75, 87, 100]
+
+
+def test_the_progress_of_a_bag_without_index_is_reported_too(timeline, tmp_path):
+    """Bags read through their storage plugin report like before indexes existed."""
+    add_fake_bag(timeline, tmp_path, 'plain.bag', ['/a'],
+                 entries=[Entry('/a', b'', BASE_TIME_NS + i) for i in range(50)])
+
+    reported = []
+    converted = timeline.get_entries_timestamps(['/a'], START_STAMP, END_STAMP, reported.append)
+
+    assert len(converted['/a']) == 50
+    assert reported == list(range(2, 101, 2))
 
 
 @pytest.fixture

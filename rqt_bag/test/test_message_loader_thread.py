@@ -71,6 +71,11 @@ class FakeTimeline:
             return None, None
         return BAG, SimpleNamespace(timestamp=position)
 
+    def get_entry_timestamp(self, t, topic=None):
+        assert topic == TOPIC or topic is None
+        stamps = [stamp for stamp in MESSAGES if stamp <= t.nanoseconds]
+        return (BAG, Time(nanoseconds=stamps[-1])) if stamps else (None, None)
+
     def has_listeners(self, topic):
         return topic in self._listeners
 
