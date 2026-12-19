@@ -26,7 +26,7 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import threading
 import time
 from typing import Callable, Iterable, Iterator, Optional, Tuple, Union
@@ -65,6 +65,7 @@ class BagTimeline(QGraphicsScene):
     """
 
     status_bar_changed_signal = Signal()
+    export_status_changed = Signal(str)
     selected_region_changed = Signal(Time, Time)
     timeline_height_changed = Signal()
 
@@ -316,7 +317,8 @@ class BagTimeline(QGraphicsScene):
 
     def get_entries_with_bags(self, topics: Optional[Union[str, Iterable[str]]],
                               start_stamp: Time, end_stamp: Time,
-                              progress_cb: Optional[Callable[[int], None]] = None) \
+                              progress_cb: Optional[Callable[[int], None]] = None,
+                              *, independent_readers: bool = False) \
             -> Iterator[Tuple[Rosbag2, Entry]]:
         """
         Get a generator of bag entries.
@@ -325,11 +327,15 @@ class BagTimeline(QGraphicsScene):
         :param start_stamp: stamp to start at, ''rclpy.time.Time''
         :param end_stamp: stamp to end at, ''rclpy.time.Time''
         :param progress_cb: callback function to report progress, called once per each percent.
+        :param independent_readers: open private readers for long-running exports, so
+            playback and navigation can continue while the caller writes each entry.
         :returns: tuple of (bag, entry) for the entries in the bag file, ''(rosbag2.Rosbag2, msg)''
         """
-        with self._bag_lock:
+        with ExitStack() as stack:
+            if not independent_readers:
+                stack.enter_context(self._bag_lock)
             relevant_bags = []
-            for b in self._bags:
+            for b in list(self._bags):
                 bag_start_time = b.get_earliest_timestamp()
                 if bag_start_time is not None and bag_start_time > end_stamp:
                     continue
@@ -338,6 +344,10 @@ class BagTimeline(QGraphicsScene):
                 if bag_end_time is not None and bag_end_time < start_stamp:
                     continue
 
+                if independent_readers:
+                    # Sequential export needs no second copy of the message index.
+                    b = Rosbag2(b.bag_path, index_plugin_classes=[])
+                    stack.callback(b.reader.close)
                 relevant_bags.append(b)
 
             generators = {}
@@ -639,115 +649,64 @@ class BagTimeline(QGraphicsScene):
     def stop_background_task(self):
         self.background_task = None
 
-    def copy_region_to_bag(self, filename):
+    def copy_region_to_bag(self, filename, topics=None):
+        """Export the selected topics in the current play region."""
+        if topics is None:
+            topics = self._get_topics()
         start_stamp, end_stamp = self._timeline_frame.play_region
-        # There is nothing to copy when none of the loaded bags has messages
-        if len(self._bags) > 0 and start_stamp is not None and end_stamp is not None:
-            self._export_region(filename, self._timeline_frame.topics, start_stamp, end_stamp)
-
-    def _export_region(self, path, topics, start_stamp, end_stamp):
-        """
-        Start a thread to save the current selection to a new bag file.
-
-        :param path: filesystem path to write to, ''str''
-        :param topics: topics to write to the file, ''list(str)''
-        :param start_stamp: start of area to save, ''rclpy.time.Time''
-        :param end_stamp: end of area to save, ''rclpy.time.Time''
-        """
-        if not self.start_background_task('Copying messages to "%s"' % path):
+        if not self._bags or not topics or start_stamp is None or end_stamp is None:
             return
-        # TODO implement a status bar area with information on the current save status
-        bag_entries = list(self.get_entries_with_bags(topics, start_stamp, end_stamp))
-
-        if self.background_task_cancel:
+        if not self.start_background_task('Copying messages to "%s"' % filename):
             return
-
-        # Get the total number of messages to copy
-        total_messages = len(bag_entries)
-
-        # If no messages, prompt the user and return
-        if total_messages == 0:
-            QMessageBox(QMessageBox.Icon.Warning, 'rqt_bag', 'No messages found',
-                        QMessageBox.StandardButton.Ok).exec()
-            self.stop_background_task()
-            return
-
-        # Export the messages in the selected region
-        try:
-            storage_options = rosbag2_py.StorageOptions(uri=path, storage_id=self.storage_id)
-
-            converter_options = rosbag2_py.ConverterOptions(
-                input_serialization_format=self.serialization_format,
-                output_serialization_format=self.serialization_format)
-
-            rosbag_writer = rosbag2_py.SequentialWriter()
-            rosbag_writer.open(storage_options, converter_options)
-        except Exception:
-            QMessageBox(QMessageBox.Icon.Warning, 'rqt_bag',
-                        'Error opening bag file [%s] for writing' % path,
-                        QMessageBox.StandardButton.Ok).exec()
-            self.stop_background_task()
-            return
-
-        # Run copying in a background thread
         self._export_thread = threading.Thread(
-            target=self._run_export_region,
-            args=(rosbag_writer, topics, start_stamp, end_stamp, bag_entries, path,
-                  self.serialization_format))
+            target=self._export_region,
+            args=(filename, tuple(topics), start_stamp, end_stamp))
         self._export_thread.start()
 
-    def _run_export_region(self, rosbag_writer, topics, start_stamp, end_stamp, bag_entries,
-                           export_filename, serialization_format):
-        """
-        Threaded function that saves the current selection to a new bag file.
+    def _export_region(self, path, topics, start_stamp, end_stamp):
+        """Write messages incrementally without blocking the GUI."""
+        writer = None
+        status = ''
 
-        :param rosbag_writer: writer of the bag to save to, ''rosbag2_py.SequentialWriter''
-        :param topics: topics to write to the file, ''list(str)''
-        :param start_stamp: start of area to save, ''rclpy.time.Time''
-        :param end_stamp: end of area to save, ''rclpy.time.Time''
-        """
-        total_messages = len(bag_entries)
-        update_step = max(1, total_messages / 100)
-        message_num = 1
-        progress = 0
-        database_topics = set()
-
-        # Write out the messages
-        for bag, entry in bag_entries:
-            if self.background_task_cancel:
-                break
-            try:
-                # Add any new topics to the database
-                if entry.topic not in database_topics:
-                    topic_metadata = bag.get_topic_metadata(entry.topic)
-                    rosbag_writer.create_topic(topic_metadata)
-                    database_topics.add(entry.topic)
-
-                # Then write it out
-                rosbag_writer.write(entry.topic, entry.data, entry.timestamp)
-            except Exception as ex:
-                qWarning(f'Error exporting message at position {str(entry.timestamp)}: {str(ex)}')
-                self.stop_background_task()
-                return
-
-            if message_num % update_step == 0 or message_num == total_messages:
-                new_progress = int(100.0 * (float(message_num) / total_messages))
-                if new_progress != progress:
-                    progress = new_progress
-                    if not self.background_task_cancel:
-                        self.background_progress = progress
-                        self.status_bar_changed_signal.emit()
-
-            message_num += 1
-
-        # Close the bag
-        try:
-            self.background_progress = 0
+        def report_progress(progress):
+            self.background_progress = progress
             self.status_bar_changed_signal.emit()
-        except Exception as ex:
-            QMessageBox(QMessageBox.Icon.Warning, 'rqt_bag', 'Error closing bag file [%s]: %s' % (
-                export_filename, str(ex)), QMessageBox.StandardButton.Ok).exec()
-        self.stop_background_task()
+
+        try:
+            with closing(self.get_entries_with_bags(
+                    topics, start_stamp, end_stamp, report_progress,
+                    independent_readers=True)) as entries:
+                written_topics = set()
+                for bag, entry in entries:
+                    if self.background_task_cancel:
+                        break
+                    if writer is None:
+                        writer = rosbag2_py.SequentialWriter()
+                        writer.open(
+                            rosbag2_py.StorageOptions(uri=path, storage_id=self.storage_id),
+                            rosbag2_py.ConverterOptions(
+                                input_serialization_format=self.serialization_format,
+                                output_serialization_format=self.serialization_format))
+                    if entry.topic not in written_topics:
+                        writer.create_topic(bag.get_topic_metadata(entry.topic))
+                        written_topics.add(entry.topic)
+                    writer.write(entry.topic, entry.data, entry.timestamp)
+            if writer is None and not self.background_task_cancel:
+                status = 'No messages found in the selected topics and time range'
+        except Exception as error:
+            status = 'Error exporting bag to "%s": %s' % (path, error)
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception as error:
+                    if not status:
+                        status = 'Error closing bag "%s": %s' % (path, error)
+            self.background_progress = 0
+            self.stop_background_task()
+            self.status_bar_changed_signal.emit()
+            if not self.background_task_cancel:
+                self.export_status_changed.emit(status)
 
     def read_message(self, bag, position, topic):
         with self._message_loading(), self._bag_lock:

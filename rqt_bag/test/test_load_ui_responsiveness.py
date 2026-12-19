@@ -47,7 +47,7 @@ import rosbag2_py
 from rqt_bag import bag_helper
 from rqt_bag.bag_timeline import BagTimeline
 from rqt_bag.bag_widget import BagWidget
-from rqt_bag.rosbag2 import Entry
+from rqt_bag.rosbag2 import Entry, Rosbag2
 
 from std_msgs.msg import String
 
@@ -328,3 +328,117 @@ def test_load_bag_failure_keeps_the_ui_usable(bag_widget, qapp):
 
     assert bag_widget._timeline._bags == []
     assert 'failed' in bag_widget._status_text
+
+
+@pytest.mark.parametrize('full_timeline', [False, True])
+def test_save_selected_topics_and_region(bag_widget, tmp_path, monkeypatch, full_timeline):
+    """Export just the selected messages, including both ends of the time range."""
+    from python_qt_binding.QtWidgets import QFileDialog
+
+    source = str(tmp_path / 'source')
+    target = str(tmp_path / 'selection')
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=source, storage_id='mcap'),
+                rosbag2_py.ConverterOptions())
+    for topic in (TOPIC, '/other'):
+        writer.create_topic(rosbag2_py.TopicMetadata(
+            id=0, name=topic, type=DATATYPE, serialization_format='cdr'))
+    second = 1_000_000_000
+    stamps = [BASE_TIME_NS + i * second for i in range(5)]
+    # A float round trip moves the first stamp forward and the last one back.
+    stamps[0] += 123
+    stamps[-1] += 111
+    for i, topic in enumerate([TOPIC, TOPIC, '/other', TOPIC, TOPIC]):
+        writer.write(topic, serialize_message(String(data=str(i))), stamps[i])
+    writer.close()
+
+    bag_widget._bag_opened(Rosbag2(source), source, None)
+    assert bag_widget.save_button.isEnabled()
+    timeline = bag_widget._timeline
+    frame = timeline._timeline_frame
+    if full_timeline:
+        frame._selected_left = bag_helper.to_sec(frame.start_stamp)
+        frame._selected_right = bag_helper.to_sec(frame.end_stamp)
+        expected = (0, 1, 3, 4)
+    else:
+        frame._selected_left = stamps[1] / second
+        frame._selected_right = stamps[3] / second
+        expected = (1, 3)
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args: (target, ''))
+    bag_widget.save_button.click()
+    selection = bag_widget.topic_selection
+    assert not selection.from_nodes_button.isVisible()
+    assert not selection.ok_button.isEnabled()
+    selection.items_list[selection.topic_list.index(TOPIC)].click()
+    selection.ok_button.click()
+    timeline._export_thread.join(10)
+    assert not timeline._export_thread.is_alive()
+    assert timeline.background_task is None
+
+    result = Rosbag2(target)
+    assert result.get_topics() == [TOPIC]
+    entries = result.get_entries_in_range(
+        result.get_earliest_timestamp(), result.get_latest_timestamp())
+    assert [(e.timestamp, e.data) for e in entries] == [
+        (stamps[i], serialize_message(String(data=str(i)))) for i in expected]
+
+
+def test_cancel_export(bag_widget, tiny_bag, monkeypatch):
+    """Canceling the save dialog must not start an export."""
+    from python_qt_binding.QtWidgets import QFileDialog
+
+    bag_widget._bag_opened(Rosbag2(tiny_bag), tiny_bag, None)
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args: ('', ''))
+    monkeypatch.setattr(bag_widget._timeline, 'copy_region_to_bag',
+                        lambda *args: pytest.fail('Unexpected export'))
+    bag_widget.save_button.click()
+    selection = bag_widget.topic_selection
+    selection.item_all.click()
+    selection.ok_button.click()
+    assert bag_widget.save_button.isEnabled()
+
+
+def test_save_disabled_for_bag_without_messages(bag_widget, tmp_path):
+    """A topic in the metadata alone does not give us a time range to export."""
+    source = str(tmp_path / 'empty')
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=source, storage_id='mcap'),
+                rosbag2_py.ConverterOptions())
+    writer.create_topic(rosbag2_py.TopicMetadata(
+        id=0, name=TOPIC, type=DATATYPE, serialization_format='cdr'))
+    writer.close()
+
+    bag_widget._bag_opened(Rosbag2(source), source, None)
+    assert not bag_widget.save_button.isEnabled()
+
+
+def test_export_does_not_block_navigation(timeline, tiny_bag, tmp_path, monkeypatch):
+    """A slow or failing writer must not monopolize the timeline reader."""
+    writing = threading.Event()
+    resume = threading.Event()
+
+    class SlowWriter(rosbag2_py.SequentialWriter):
+
+        def write(self, *args):
+            writing.set()
+            resume.wait(10)
+            raise OSError('write failed')
+
+    bag = Rosbag2(tiny_bag, index_plugin_classes=[])
+    timeline.add_bag(bag)
+    monkeypatch.setattr(rosbag2_py, 'SequentialWriter', SlowWriter)
+    timeline.copy_region_to_bag(str(tmp_path / 'selection'), [TOPIC])
+    try:
+        assert writing.wait(10)
+        assert timeline._bag_lock.acquire(timeout=1)
+        try:
+            assert timeline.get_entry_timestamp_after(
+                Time(nanoseconds=BASE_TIME_NS - 1), TOPIC) == (bag, START_STAMP)
+        finally:
+            timeline._bag_lock.release()
+    finally:
+        resume.set()
+        timeline._export_thread.join(10)
+    assert not timeline._export_thread.is_alive()
+    assert timeline.background_task is None
+    assert bag.get_entry(START_STAMP, TOPIC).timestamp == BASE_TIME_NS

@@ -215,6 +215,7 @@ class BagWidget(QWidget):
         self._entry_loading_refresh_pending = False
 
         self._timeline.status_bar_changed_signal.connect(self._update_status_bar)
+        self._timeline.export_status_changed.connect(self.set_status_text.emit)
         # the timeline only calculates its own bounds while it is drawn, so it has to report
         # them back. the update is queued to leave the current paint event alone
         self._timeline.timeline_height_changed.connect(
@@ -413,9 +414,9 @@ class BagWidget(QWidget):
         self.slower_button.setEnabled(True)
         self.begin_button.setEnabled(True)
         self.end_button.setEnabled(True)
-        self.save_button.setEnabled(False)
         self.record_button.setEnabled(False)
         self._timeline.add_bag(bag)
+        self.save_button.setEnabled(self._timeline._get_start_stamp() is not None)
         qDebug(f"Done loading '{filename.encode(errors='replace')}'")
         # put the progress bar back the way it was
         self.set_status_text.emit('')
@@ -439,15 +440,23 @@ class BagWidget(QWidget):
             self.save_button.setEnabled(False)
             self.load_button.setEnabled(True)
             return
-        # TODO(Yadunund): Enable this code pathway when support for extracting regions
-        # from loaded bags is available.
+        topics = self._timeline._get_topics()
+        if not topics:
+            return
+        previous_selection = getattr(self, 'topic_selection', None)
+        if previous_selection:
+            previous_selection.close()
+        self.topic_selection = TopicSelection(self._timeline._context.node, export_topics=topics)
+        self.topic_selection.export_topics_selected.connect(self._on_export_topics_selected)
+
+    def _on_export_topics_selected(self, topics):
         # Get the bag name to save to, prepopulating the dialog input with the current time
         proposed_filename = time.strftime('%Y-%m-%d-%H-%M-%S', time.localtime(time.time()))
         filename = QFileDialog.getSaveFileName(self,
                                                self.tr('Save selected region...'),
                                                proposed_filename)
         if filename[0] != '':
-            self._timeline.copy_region_to_bag(filename[0])
+            self._timeline.copy_region_to_bag(filename[0], topics)
 
     def _set_status_text(self, text):
         self._status_text = text
@@ -559,6 +568,9 @@ class BagWidget(QWidget):
 
     def shutdown_all(self):
         self._closing = True
+        selection = getattr(self, 'topic_selection', None)
+        if selection:
+            selection.close()
         self._bag_loader.stop()
         self._timeline.handle_close()
 
