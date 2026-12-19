@@ -277,11 +277,18 @@ class TimelineFrame(QGraphicsItem):
 
     @property
     def play_region(self):
-        if self.has_selected_region:
-            return (
-                Time(seconds=self._selected_left), Time(seconds=self._selected_right))
-        else:
+        if not self.has_selected_region:
             return (self._start_stamp, self._end_stamp)
+
+        # Float seconds cannot represent every nanosecond at epoch timestamps.
+        # Reuse the exact bounds so an inclusive selection keeps both edge messages.
+        start = self._start_stamp
+        end = self._end_stamp
+        if start is None or self._selected_left > bag_helper.to_sec(start):
+            start = Time(seconds=self._selected_left)
+        if end is None or self._selected_right < bag_helper.to_sec(end):
+            end = Time(seconds=self._selected_right)
+        return (start, end)
 
     def emit_play_region(self):
         play_region = self.play_region

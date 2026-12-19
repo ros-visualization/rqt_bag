@@ -330,7 +330,8 @@ def test_load_bag_failure_keeps_the_ui_usable(bag_widget, qapp):
     assert 'failed' in bag_widget._status_text
 
 
-def test_save_selected_topics_and_region(bag_widget, tmp_path, monkeypatch):
+@pytest.mark.parametrize('full_timeline', [False, True])
+def test_save_selected_topics_and_region(bag_widget, tmp_path, monkeypatch, full_timeline):
     """Export just the selected messages, including both ends of the time range."""
     from python_qt_binding.QtWidgets import QFileDialog
 
@@ -343,15 +344,26 @@ def test_save_selected_topics_and_region(bag_widget, tmp_path, monkeypatch):
         writer.create_topic(rosbag2_py.TopicMetadata(
             id=0, name=topic, type=DATATYPE, serialization_format='cdr'))
     second = 1_000_000_000
+    stamps = [BASE_TIME_NS + i * second for i in range(5)]
+    # A float round trip moves the first stamp forward and the last one back.
+    stamps[0] += 123
+    stamps[-1] += 111
     for i, topic in enumerate([TOPIC, TOPIC, '/other', TOPIC, TOPIC]):
-        writer.write(topic, serialize_message(String(data=str(i))), BASE_TIME_NS + i * second)
+        writer.write(topic, serialize_message(String(data=str(i))), stamps[i])
     writer.close()
 
     bag_widget._bag_opened(Rosbag2(source), source, None)
     assert bag_widget.save_button.isEnabled()
     timeline = bag_widget._timeline
-    timeline._timeline_frame._selected_left = BASE_TIME_NS / second + 1
-    timeline._timeline_frame._selected_right = BASE_TIME_NS / second + 3
+    frame = timeline._timeline_frame
+    if full_timeline:
+        frame._selected_left = bag_helper.to_sec(frame.start_stamp)
+        frame._selected_right = bag_helper.to_sec(frame.end_stamp)
+        expected = (0, 1, 3, 4)
+    else:
+        frame._selected_left = stamps[1] / second
+        frame._selected_right = stamps[3] / second
+        expected = (1, 3)
     monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args: (target, ''))
     bag_widget.save_button.click()
     selection = bag_widget.topic_selection
@@ -368,7 +380,7 @@ def test_save_selected_topics_and_region(bag_widget, tmp_path, monkeypatch):
     entries = result.get_entries_in_range(
         result.get_earliest_timestamp(), result.get_latest_timestamp())
     assert [(e.timestamp, e.data) for e in entries] == [
-        (BASE_TIME_NS + i * second, serialize_message(String(data=str(i)))) for i in (1, 3)]
+        (stamps[i], serialize_message(String(data=str(i)))) for i in expected]
 
 
 def test_cancel_export(bag_widget, tiny_bag, monkeypatch):
@@ -406,6 +418,7 @@ def test_export_does_not_block_navigation(timeline, tiny_bag, tmp_path, monkeypa
     resume = threading.Event()
 
     class SlowWriter(rosbag2_py.SequentialWriter):
+
         def write(self, *args):
             writing.set()
             resume.wait(10)
