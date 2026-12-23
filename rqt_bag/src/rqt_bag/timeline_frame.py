@@ -916,7 +916,7 @@ class TimelineFrame(QGraphicsItem):
                     break
                 topic_cache = topic_caches[t]
                 if len(topic_cache) > 0:
-                    # The start time can precede this topic's cache when anothertopic
+                    # The start time can precede this topic's cache when another topic
                     # has a shorter cache, so part of the answer is cached already.
                     cached = len(topic_cache) - bisect.bisect_left(topic_cache, start_seconds)
                     if 0 < cached <= len(stamps) and stamps[0] == topic_cache[-cached] \

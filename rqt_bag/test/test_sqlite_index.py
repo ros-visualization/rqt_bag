@@ -46,7 +46,8 @@ import rosbag2_py
 from rqt_bag.bag_index import BagNotSupported
 from rqt_bag.mcap_index import McapIndex
 from rqt_bag.rosbag2 import Rosbag2
-from rqt_bag.sqlite_index import _PACKED_DIGITS, _SqliteFile, SQLiteIndex
+from rqt_bag.sqlite_index import (
+    _LENGTH_FACTOR, _MAX_MESSAGES_PER_BATCH, _PACKED_DIGITS, _SqliteFile, SQLiteIndex)
 from std_msgs.msg import String
 
 TOPIC_A = '/alpha'
@@ -237,20 +238,15 @@ def test_index_reports_unknown_topic(plain_bag, tmp_path):
 
 def _lower_string_limit(monkeypatch, length):
     """
-    Make SQLite refuse values longer than the given number of bytes.
+    Make the indexer believe SQLite refuses values longer than the given number of bytes.
 
     That limit is what a topic of more than 31 million messages runs into when
     SQLite concatenates its packed message index, so lowering it asks the same
-    code path of a small bag.
+    code path of a small bag. The limit is lowered where it is queried rather
+    than through Connection.setlimit, which only exists since Python 3.11:
+    batching works the same way however the limit gets there.
     """
-    open_file = _SqliteFile._open
-
-    def _open(self):
-        connection = open_file(self)
-        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, length)
-        return connection
-
-    monkeypatch.setattr(_SqliteFile, '_open', _open)
+    monkeypatch.setattr('rqt_bag.sqlite_index._length_limit', lambda _connection: length)
 
 
 @pytest.mark.parametrize('length, expected', [
@@ -264,6 +260,21 @@ def test_the_batch_size_follows_the_string_limit(plain_bag, monkeypatch, length,
     _lower_string_limit(monkeypatch, length)
     index_file = _SqliteFile(next(Path(plain_bag).glob('*.db3')))
     try:
+        assert index_file._messages_per_batch() == expected
+    finally:
+        index_file.close()
+
+
+@pytest.mark.skipif(
+    not hasattr(sqlite3.Connection, 'getlimit'),
+    reason='Connection.getlimit only exists since Python 3.11')
+def test_the_batch_size_follows_the_actual_string_limit(plain_bag):
+    """The indexer trusts the limit the database reports as its own."""
+    index_file = _SqliteFile(next(Path(plain_bag).glob('*.db3')))
+    try:
+        reported = index_file._connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        expected = max(1, min(_MAX_MESSAGES_PER_BATCH,
+                              reported // (_LENGTH_FACTOR * _PACKED_DIGITS)))
         assert index_file._messages_per_batch() == expected
     finally:
         index_file.close()

@@ -105,10 +105,24 @@ _MAX_MESSAGES_PER_BATCH = 10_000_000
 # arrays of the index hold integers in the byte order of the machine
 _SWAP_BYTES = sys.byteorder == 'little'
 _PACK_I64: Callable[[int], bytes] = struct.Struct('@q').pack
+# The default SQLITE_MAX_LENGTH of SQLite, used when the actual limit cannot be
+# queried (https://www.sqlite.org/limits.html). Overestimating the limit only
+# makes an oversized query fail, and such a bag is read without an index.
+_DEFAULT_LENGTH_LIMIT = 1_000_000_000
 
 
 class SqliteIndexError(BagIndexError):
     """Raised when a file is not a rosbag2 SQLite3 bag this module can index."""
+
+
+def _length_limit(connection: sqlite3.Connection) -> int:
+    """Get the maximum length of SQLite strings."""
+    # Connection.getlimit is available since Python 3.11. Older Pythons will
+    # use the default.
+    getlimit = getattr(connection, 'getlimit', None)
+    if getlimit is None:
+        return _DEFAULT_LENGTH_LIMIT
+    return getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
 
 
 class _SqliteFile(ArrayBackedIndexFile):
@@ -194,9 +208,10 @@ class _SqliteFile(ArrayBackedIndexFile):
 
         SQLite refuses to build a value longer than ``SQLITE_LIMIT_LENGTH``.
         A bag needs more than 31 million messages of one file and one topic to run
-        into that with the default limit, but we rather ask for the limit than assume.
+        into that with the default limit, but we rather ask for the limit than assume
+        (see :func:`_length_limit` for what is assumed when it cannot be asked).
         """
-        length_limit = self._connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        length_limit = _length_limit(self._connection)
         return max(1, min(_MAX_MESSAGES_PER_BATCH,
                           length_limit // (_LENGTH_FACTOR * _PACKED_DIGITS)))
 
