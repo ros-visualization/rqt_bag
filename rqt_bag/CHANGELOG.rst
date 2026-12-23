@@ -2,8 +2,8 @@
 Changelog for package rqt_bag
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Forthcoming
------------
+2.2.8 (2026-12-23)
+------------------
 * Make the progressbar actually work when bags are loading (backport `#235 <https://github.com/ros-visualization/rqt_bag/issues/235>`_) (`#255 <https://github.com/ros-visualization/rqt_bag/issues/255>`_)
   (cherry picked from commit 5effc07cec19bf2513b578a2b09c1eb1951d19af)
   Co-authored-by: Martin Pecka <peckama2@fel.cvut.cz>
