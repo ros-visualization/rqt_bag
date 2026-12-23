@@ -2,6 +2,33 @@
 Changelog for package rqt_bag
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* Export selected topics and a time range from a loaded bag (`#258 <https://github.com/ros-visualization/rqt_bag/issues/258>`_)
+  Co-authored-by: C1801SYQ <219296529+C1801SYQ@users.noreply.github.com>
+* fix: Better estimate the number of entries in a bag (`#247 <https://github.com/ros-visualization/rqt_bag/issues/247>`_)
+* feat: Utilize MCAP index if present to speed up bag loading (`#234 <https://github.com/ros-visualization/rqt_bag/issues/234>`_)
+* Fix hang when stopping the recorder twice (`#240 <https://github.com/ros-visualization/rqt_bag/issues/240>`_)
+  The topic polling thread acquired the stop condition on every iteration and never released it, so the thread finished while holding the lock. A second stop(), which happens when rqt_bag is closed after the recording was stopped, blocked forever.
+  Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+* Destroy the recorder subscriptions when it stops (`#243 <https://github.com/ros-visualization/rqt_bag/issues/243>`_)
+  destroy_subscription() was called with an extra argument. The TypeError was swallowed, so the subscriptions were never destroyed: not when the recording stopped, and not when a topic reached its message limit.
+  Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+* Record topics that appear after the recording started (`#241 <https://github.com/ros-visualization/rqt_bag/issues/241>`_)
+  Topics were only created in the bag when the recording started. The first message on a topic discovered later made the writer fail, which ended the write thread and silently stopped the whole recording.
+  Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+* Fix navigation keys raising when no bag is loaded (`#244 <https://github.com/ros-visualization/rqt_bag/issues/244>`_)
+  Home, End, Left and Right raised an exception when pressed before loading a bag, because the timeline has no stamps yet.
+  Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+* Fix loading bags without messages (`#246 <https://github.com/ros-visualization/rqt_bag/issues/246>`_)
+  The metadata of a bag without messages starts at the maximum time, and adding to it overflowed while loading the bag. Such bags now report no timestamps, and stepping and exporting do nothing while no loaded bag has messages.
+  Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+* fix: Fixed crash when dragging the playhead before time 0. (`#254 <https://github.com/ros-visualization/rqt_bag/issues/254>`_)
+* Publish topics from bags without recorded QoS profiles (`#242 <https://github.com/ros-visualization/rqt_bag/issues/242>`_)
+  Publishing a topic whose metadata has no offered QoS profiles raised an IndexError for every message. Fall back to the default QoS, as ros2 bag play does.
+  Co-authored-by: Claude Fable 5.2 <noreply@anthropic.com>
+* Contributors: Alejandro Hernández Cordero, C1801SYQ, Martin Pecka
+
 2.3.7 (2026-12-11)
 ------------------
 * Fix division by zero indexing bags of zero duration (`#245 <https://github.com/ros-visualization/rqt_bag/issues/245>`_)
