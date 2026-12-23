@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+SPDX-License-Identifier: BSD-3-Clause
+SPDX-FileCopyrightText: Open Robotics
+-->
+<library path="src">
+  <class name="SQLiteIndexPlugin" type="rqt_bag.sqlite_index.SQLiteIndexPlugin" base_class_type="rqt_bag::BagIndexPlugin">
+    <description>
+      Fast index for SQLite bags.
+    </description>
+  </class>
+
+  <class name="McapIndexPlugin" type="rqt_bag.mcap_index.McapIndexPlugin" base_class_type="rqt_bag::BagIndexPlugin">
+    <description>
+      Fast index for MCAP bags.
+    </description>
+  </class>
+</library>

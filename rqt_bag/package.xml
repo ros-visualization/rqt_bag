@@ -24,9 +24,11 @@
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>python3-pytest</test_depend>
+  <test_depend>python3-zstandard</test_depend>
 
   <export>
     <build_type>ament_python</build_type>
+    <rqt_bag plugin="${prefix}/index_plugins.xml"/>
     <rqt_gui plugin="${prefix}/plugin.xml"/>
   </export>
 </package>

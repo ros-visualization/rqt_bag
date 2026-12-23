@@ -906,14 +906,32 @@ class TimelineFrame(QGraphicsItem):
         newly_added = 0
         completed = False
         try:
-            for entry in self.scene().get_entries(topics, start_time, end_time, progress_cb):
-                if entry.topic in self.invalidated_caches:
+            topic_stamps = self.scene().get_entries_timestamps(
+                topics, start_time, end_time, progress_cb)
+            start_seconds = bag_helper.to_sec(start_time)
+            for t, stamps in topic_stamps.items():
+                if t in self.invalidated_caches:
                     # A bag with this topic was added in the meantime, so what is being
                     # read is outdated.
                     break
-                topic_caches[entry.topic].append(
-                    bag_helper.to_sec(Time(nanoseconds=entry.timestamp)))
-                newly_added += 1
+                topic_cache = topic_caches[t]
+                if len(topic_cache) > 0:
+                    # The start time can precede this topic's cache when another topic
+                    # has a shorter cache, so part of the answer is cached already.
+                    cached = len(topic_cache) - bisect.bisect_left(topic_cache, start_seconds)
+                    if 0 < cached <= len(stamps) and stamps[0] == topic_cache[-cached] \
+                            and stamps[cached - 1] == topic_cache[-1]:
+                        # The cache ends exactly where the answer continues: skip it by
+                        # count. Skipping by value would lose messages sharing a
+                        # timestamp with the last cached one.
+                        stamps = stamps[cached:]
+                    else:
+                        # The cache does not line up with the beginning of the answer,
+                        # e.g. because it was filled message by message while recording:
+                        # keep whatever is newer than its last stamp.
+                        stamps = [stamp for stamp in stamps if stamp > topic_cache[-1]]
+                topic_caches[t].extend(stamps)
+                newly_added += len(stamps)
             else:
                 completed = True
         finally:
@@ -924,9 +942,7 @@ class TimelineFrame(QGraphicsItem):
                         if self.index_cache.get(t) is topic_caches[t]:
                             del self.index_cache[t]
                         self.invalidated_caches.add(t)
-
         return newly_added
-
 
     def cache_message(self, topic, t):
         """
@@ -938,7 +954,6 @@ class TimelineFrame(QGraphicsItem):
 
         topic_cache = self.index_cache.setdefault(topic, [])
         topic_cache.append(bag_helper.to_sec(t))
-
 
     def _find_regions(self, stamps, max_interval):
         """
