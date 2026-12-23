@@ -42,11 +42,13 @@ The properties worth testing are the ones the generic interface promises:
   progress and declines a bag the same way, whatever the storage is.
 """
 
+from __future__ import annotations
+
 from array import array
 import gc
 import os
 from pathlib import Path
-from typing import Callable, Generator, override
+from typing import Callable, Generator
 
 import pytest
 
@@ -56,6 +58,7 @@ from rclpy.time import Time
 import rosbag2_py
 from rosbag2_py import BagMetadata, StorageFilter
 
+from rqt_bag._compat import override
 from rqt_bag.bag_index import (
     ArrayBackedIndex, ArrayBackedIndexFile, BagIndex, BagIndexError, BagNotSupported,
     BagReader, IndexStats, LOCATION_BITS, MessageIndexArrayData, sorted_topic_index,

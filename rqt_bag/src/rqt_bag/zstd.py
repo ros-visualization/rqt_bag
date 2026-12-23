@@ -31,6 +31,8 @@
 
 """ZSTD decompression shim (uses python3-zstandard if available, falls back to libzstd1)."""
 
+from __future__ import annotations
+
 from typing import Callable
 
 _ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'

@@ -28,6 +28,8 @@
 
 """Helper functions for bag files and timestamps."""
 
+from __future__ import annotations
+
 from math import asin, atan2
 from typing import Iterable, Sequence, Tuple
 

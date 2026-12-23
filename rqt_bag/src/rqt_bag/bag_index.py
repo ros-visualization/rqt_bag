@@ -44,19 +44,23 @@ timestamps without reading the message payloads.
 To implement an index backend, export an rqt_bag plugin based on BagIndexPlugin class.
 """
 
+from __future__ import annotations
+
 import abc
 from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from enum import auto, Enum
-from itertools import pairwise
 from pathlib import Path
 import time
-from typing import Callable, override, Self, Sequence, SupportsInt
+from typing import Callable, Generic, Sequence, SupportsInt, Tuple, TypeVar, Union
 
 from rclpy import logging
 from rosbag2_py import BagMetadata, SequentialCompressionReader, SequentialReader
 
+from rqt_bag._compat import override
+from rqt_bag._compat import pairwise
+from rqt_bag._compat import Self
 from rqt_bag.zstd import decompress, has_zstd, is_zstd_compressed, unavailable_reason, ZstdError
 
 
@@ -79,7 +83,7 @@ class BagNotSupported(BagIndexError):
         super().__init__(message or 'the bag is not supported by this index backend')
 
 
-BagReader = SequentialReader | SequentialCompressionReader
+BagReader = Union[SequentialReader, SequentialCompressionReader]
 
 
 class BagIndex(abc.ABC):
@@ -293,7 +297,7 @@ class BagIndexPlugin(abc.ABC):
         """Return the BagIndex class that this plugin implements."""
 
 
-MessageIndexArrayData = tuple[array[int], array[int], array[int]]
+MessageIndexArrayData = Tuple[array, array, array]
 """
 The timestamps, message locations and per-message offsets of the messages of
 one topic, as parallel arrays. The positions used by the queries of
@@ -453,7 +457,10 @@ class ArrayBackedIndexFile(abc.ABC):
         return 1.0
 
 
-class ArrayBackedIndex[IndexFileType: ArrayBackedIndexFile](BagIndex):
+IndexFileType = TypeVar('IndexFileType', bound=ArrayBackedIndexFile)
+
+
+class ArrayBackedIndex(BagIndex, Generic[IndexFileType]):
     """
     Bag index that keeps the messages of every topic in parallel arrays.
 

@@ -51,6 +51,8 @@ rosbag2 writes; anything unexpected raises, and the caller is expected to
 fall back to the regular storage plugin reader.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import IntEnum, unique
 import os
@@ -58,10 +60,11 @@ from pathlib import Path
 import struct
 import sys
 import threading
-from typing import Callable, Iterator, override, SupportsInt
+from typing import Callable, Iterator, SupportsInt, Tuple, Union
 
 from rosbag2_py import BagMetadata
 
+from rqt_bag._compat import override
 from rqt_bag.bag_index import (
     array_from_bytes, ArrayBackedIndex, ArrayBackedIndexFile, BagIndex, BagIndexError,
     BagIndexPlugin, BagNotSupported, LOCATION_BITS, MAX_LOCATIONS_PER_FILE, MessageIndexArrayData)
@@ -116,7 +119,8 @@ INDEX_FLUSH_CHUNKS = 4096
 # packing, and ArrayBackedIndex checks it.
 MAX_CHUNKS_PER_FILE = MAX_LOCATIONS_PER_FILE - 1
 
-UnpackFromIntType = Callable[[bytes, int], tuple[int, ...]] | Callable[[bytes], tuple[int, ...]]
+UnpackFromIntType = Union[
+    Callable[[bytes, int], Tuple[int, ...]], Callable[[bytes], Tuple[int, ...]]]
 _UNPACK_U16: UnpackFromIntType = struct.Struct('<H').unpack_from
 _UNPACK_U32: UnpackFromIntType = struct.Struct('<I').unpack_from
 _UNPACK_U64: UnpackFromIntType = struct.Struct('<Q').unpack_from

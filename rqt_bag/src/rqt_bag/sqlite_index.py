@@ -52,16 +52,19 @@ messages than fit into one such string is therefore asked for them in batches
 of rowids, whose packed strings Python concatenates again.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 import sqlite3
 import struct
 import sys
 import threading
-from typing import Callable, override
+from typing import Callable
 
 from rclpy import logging
 from rosbag2_py import BagMetadata
 
+from rqt_bag._compat import override
 from rqt_bag.bag_index import (
     array_from_bytes, ArrayBackedIndex, ArrayBackedIndexFile, BagIndex, BagIndexError,
     BagIndexPlugin, BagNotSupported, LOCATION_BITS, MessageIndexArrayData)

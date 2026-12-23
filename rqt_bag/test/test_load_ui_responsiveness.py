@@ -48,6 +48,7 @@ from rqt_bag import bag_helper
 from rqt_bag.bag_timeline import BagTimeline
 from rqt_bag.bag_widget import BagWidget
 from rqt_bag.rosbag2 import Entry
+from rqt_bag.timeline_frame import TimelineFrame
 
 from std_msgs.msg import String
 
@@ -230,6 +231,55 @@ def add_fake_bag(timeline, tmp_path, name, topics, **kwargs):
     bag = FakeBag({DATATYPE: topics}, str(bag_path), **kwargs)
     timeline.add_bag(bag)
     return bag
+
+
+def make_index_cache_frame(read):
+    """Make the state needed by TimelineFrame._update_index_cache without starting its thread."""
+    scene = SimpleNamespace(get_entries_timestamps=read)
+    return SimpleNamespace(
+        _start_stamp=Time(nanoseconds=1_000_000_000),
+        _end_stamp=Time(nanoseconds=3_000_000_000),
+        index_cache_cv=threading.Condition(),
+        index_cache={},
+        invalidated_caches={TOPIC},
+        scene=lambda: scene)
+
+
+def test_index_cache_reads_timestamps_only_once():
+    """A cache update must not repeat the timestamp query after its main loop."""
+    reads = []
+
+    def read(topics, start_stamp, end_stamp, progress_cb):
+        reads.append(topics)
+        return {topic: [1.0, 2.0] for topic in topics}
+
+    frame = make_index_cache_frame(read)
+
+    assert TimelineFrame._update_index_cache(frame, [TOPIC]) == 2
+    assert len(reads) == 1
+    assert frame.index_cache[TOPIC] == [1.0, 2.0]
+
+
+def test_index_cache_handles_invalidation_during_read():
+    """Adding a bag during a read invalidates the cache without causing a KeyError."""
+    reads = 0
+    frame = None
+
+    def read(topics, start_stamp, end_stamp, progress_cb):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            # This is the cache invalidation performed by BagTimeline.add_bag().
+            with frame.index_cache_cv:
+                frame.invalidated_caches.add(TOPIC)
+                frame.index_cache.pop(TOPIC, None)
+        return {topic: [1.0] for topic in topics}
+
+    frame = make_index_cache_frame(read)
+
+    assert TimelineFrame._update_index_cache(frame, [TOPIC]) == 0
+    assert reads == 1
+    assert frame.invalidated_caches == {TOPIC}
 
 
 def test_the_index_cache_progress_is_reported_as_it_goes(timeline, tmp_path):

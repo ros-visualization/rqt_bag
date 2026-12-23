@@ -29,6 +29,8 @@
 
 """A rosbag abstraction with functionality required by rqt_bag."""
 
+from __future__ import annotations
+
 from collections import namedtuple
 import os
 from pathlib import Path
