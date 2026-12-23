@@ -2,8 +2,8 @@
 Changelog for package rqt_bag
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Forthcoming
------------
+2.4.0 (2026-12-23)
+------------------
 * Export selected topics and a time range from a loaded bag (`#258 <https://github.com/ros-visualization/rqt_bag/issues/258>`_)
   Co-authored-by: C1801SYQ <219296529+C1801SYQ@users.noreply.github.com>
 * fix: Better estimate the number of entries in a bag (`#247 <https://github.com/ros-visualization/rqt_bag/issues/247>`_)
